@@ -65,7 +65,7 @@ $bridgeMcpFile = Join-Path $root 'bridge-mcp-empty.json'
 $configFile = Join-Path $root 'sessionbridge.config.json'
 $utf8       = New-Object Text.UTF8Encoding($false)
 $runnerPathSelf = $MyInvocation.MyCommand.Path
-$RUNNER_VERSION = '0.4.0'
+$RUNNER_VERSION = '0.5.0'
 
 $ID_PATTERN    = '^[A-Za-z0-9._\-]+$'
 $MODEL_PATTERN = '^[A-Za-z0-9._][A-Za-z0-9._\-/]*$'
@@ -1046,6 +1046,12 @@ function New-JobSettingsFile($id, $deny) {
 function Get-CoveredFiles {
     $files = @([pscustomobject]@{ Rel = 'sessionbridge.ps1'; Full = $runnerPathSelf })
     if (Test-Path $configFile) { $files += [pscustomobject]@{ Rel = 'sessionbridge.config.json'; Full = $configFile } }
+    # The client API service (docs/api.md) is covered whenever it is
+    # installed: an uncovered executable beside the bridge would be a
+    # job-submission surface the manifest cannot see. The api.token file
+    # is a secret and is never covered (it rotates without a re-install).
+    $apiFile = Join-Path $root 'sessionbridge-api.ps1'
+    if (Test-Path $apiFile) { $files += [pscustomobject]@{ Rel = 'sessionbridge-api.ps1'; Full = $apiFile } }
     if (Test-Path $adapterDir) {
         Get-ChildItem $adapterDir -Filter *.json | Sort-Object Name | ForEach-Object {
             $files += [pscustomobject]@{ Rel = ('adapters/' + $_.Name); Full = $_.FullName }

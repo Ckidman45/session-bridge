@@ -129,7 +129,9 @@ $config = [ordered]@{
 # Record the integrity manifest exactly as install.ps1 does (runner + config
 # + every adapter), so the runner's manifest verification is exercised.
 function Write-Manifest {
-    $rels = @('sessionbridge.ps1', 'sessionbridge.config.json') + @(
+    $rels = @('sessionbridge.ps1', 'sessionbridge.config.json')
+    if (Test-Path (Join-Path $bridge 'sessionbridge-api.ps1')) { $rels += 'sessionbridge-api.ps1' }
+    $rels += @(
         Get-ChildItem (Join-Path $bridge 'adapters') -Filter *.json | Sort-Object Name | ForEach-Object { 'adapters/' + $_.Name })
     $lines = foreach ($rel in $rels) {
         $full = Join-Path $bridge ($rel -replace '/', [IO.Path]::DirectorySeparatorChar)
@@ -1096,6 +1098,176 @@ $argv57 = if ($call57.Count -eq 1) { @($call57[0].argv) } else { @() }
 $ixMcp57 = [Array]::IndexOf($argv57, '--mcp-config')
 $mcpPath57 = if ($ixMcp57 -ge 0 -and $ixMcp57 + 1 -lt $argv57.Count) { [string]$argv57[$ixMcp57 + 1] } else { '' }
 Check 'T57 undeclared-anywhere MCP server keeps strict MCP with the empty bridge config' ($st57.state -eq 'completed' -and $call57.Count -eq 1 -and $argv57 -contains '--strict-mcp-config' -and $mcpPath57.EndsWith('bridge-mcp-empty.json') -and (($st57.warnings -join ' ') -match 'none of the declared server')) "state=$($st57.state) mcpPath=$mcpPath57"
+
+# ---------------------------------------------------------------------------
+# Client API tests (T58-T64) - the real API service (windows/
+# sessionbridge-api.ps1) over real HTTP against this test bridge root,
+# with the real runner draining behind it. curl carries the requests
+# (present on Windows 10/11 and Linux; Invoke-WebRequest's error
+# handling differs too much between PS 5.1 and 7 for status-code tests).
+Copy-Item (Join-Path (Join-Path $repo 'windows') 'sessionbridge-api.ps1') (Join-Path $bridge 'sessionbridge-api.ps1')
+$cfgApi = [IO.File]::ReadAllText((Join-Path $bridge 'sessionbridge.config.json'), $utf8) | ConvertFrom-Json
+$cfgApi | Add-Member -NotePropertyName api -NotePropertyValue ([pscustomobject]@{ enabled = $true; port = 18734; bind = 'loopback'; fireOnSubmit = $false; runnerTask = 'SessionBridge' })
+[IO.File]::WriteAllText((Join-Path $bridge 'sessionbridge.config.json'), ($cfgApi | ConvertTo-Json -Depth 6), $utf8)
+$apiToken = 'a' * 64
+[IO.File]::WriteAllText((Join-Path $bridge 'api.token'), $apiToken, $utf8)
+Write-Manifest
+$curlExe = (Get-Command 'curl.exe' -ErrorAction SilentlyContinue).Source
+if (-not $curlExe) { $curlExe = (Get-Command 'curl' -ErrorAction SilentlyContinue).Source }
+function ApiCall($method, $path, $tok, $bodyObj) {
+    $bodyFile = Join-Path $work 'api-body.tmp'
+    $args = @('-s', '-X', $method, '-o', $bodyFile, '-w', '%{http_code}')
+    if ($null -ne $tok) { $args += @('-H', "Authorization: Bearer $tok") }
+    if ($null -ne $bodyObj) {
+        $reqFile = Join-Path $work 'api-req.tmp'
+        [IO.File]::WriteAllText($reqFile, ($bodyObj | ConvertTo-Json -Depth 6 -Compress), $utf8)
+        $args += @('-H', 'Content-Type: application/json', '--data-binary', "@$reqFile")
+    }
+    $args += "http://127.0.0.1:18734$path"
+    $code = & $curlExe @args
+    $body = if (Test-Path $bodyFile) { [IO.File]::ReadAllText($bodyFile, $utf8) } else { '' }
+    return @{ code = [int]$code; body = $body }
+}
+$apiProc = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', ('"' + (Join-Path $bridge 'sessionbridge-api.ps1') + '"')) -PassThru -NoNewWindow
+$apiUp = $false
+for ($i = 0; $i -lt 60 -and -not $apiUp; $i++) {
+    Start-Sleep -Milliseconds 500
+    try { $probe = ApiCall 'GET' '/v1/health' $null $null; $apiUp = ($probe.code -eq 401) } catch {}
+}
+try {
+    # T58 - auth: every endpoint refuses without the token and with a
+    # wrong one (no unauthenticated surface, health included).
+    $noTok = ApiCall 'GET' '/v1/health' $null $null
+    $badTok = ApiCall 'GET' '/v1/health' ('b' * 64) $null
+    $noTokJobs = ApiCall 'GET' '/v1/jobs' $null $null
+    $noTokPost = ApiCall 'POST' '/v1/jobs' $null @{ id = 't58-sneak'; adapter = 'fake'; mode = 'readonly'; prompt = 'x' }
+    Check 'T58 API refuses requests with no token and with a wrong token (health, list, and submit alike)' ($apiUp -and $noTok.code -eq 401 -and $badTok.code -eq 401 -and $noTokJobs.code -eq 401 -and $noTokPost.code -eq 401 -and -not (Test-Path (Join-Path (Join-Path $bridge 'inbox') 't58-sneak.json'))) "up=$apiUp noTok=$($noTok.code) badTok=$($badTok.code) jobs=$($noTokJobs.code) post=$($noTokPost.code)"
+
+    # T59 - submit: 202 queued, the job file lands in the inbox, and a
+    # status read synthesizes 'queued' before any drain.
+    $sub = ApiCall 'POST' '/v1/jobs' $apiToken @{ id = 't59-api'; adapter = 'fake'; mode = 'readonly'; prompt = 'hello api'; cwd = $work }
+    $get59 = ApiCall 'GET' '/v1/jobs/t59-api' $apiToken $null
+    $st59 = if ($get59.code -eq 200) { $get59.body | ConvertFrom-Json } else { $null }
+    Check 'T59 API submit queues the job (202, inbox file, synthesized queued status)' ($sub.code -eq 202 -and (Test-Path (Join-Path (Join-Path $bridge 'inbox') 't59-api.json')) -and $st59 -and $st59.state -eq 'queued') "submit=$($sub.code) get=$($get59.code) state=$($st59.state)"
+
+    # T60 - edge refusals: duplicate id 409, missing mode 400, unsafe id
+    # 400, unknown version 404.
+    $dup = ApiCall 'POST' '/v1/jobs' $apiToken @{ id = 't59-api'; adapter = 'fake'; mode = 'readonly'; prompt = 'again' }
+    $noMode = ApiCall 'POST' '/v1/jobs' $apiToken @{ id = 't60-nomode'; adapter = 'fake'; prompt = 'x' }
+    $badId = ApiCall 'POST' '/v1/jobs' $apiToken @{ id = 'bad id!'; adapter = 'fake'; mode = 'readonly'; prompt = 'x' }
+    $badVer = ApiCall 'GET' '/v9/jobs' $apiToken $null
+    Check 'T60 API edge refusals (duplicate 409, missing mode 400, unsafe id 400, unknown version 404)' ($dup.code -eq 409 -and $noMode.code -eq 400 -and $badId.code -eq 400 -and $badVer.code -eq 404) "dup=$($dup.code) noMode=$($noMode.code) badId=$($badId.code) badVer=$($badVer.code)"
+
+    # T61 - lifecycle: DELETE frees a queued job; a repost drains through
+    # the REAL runner; status and output serve through the API; a
+    # finished job cannot be deleted (409).
+    $del = ApiCall 'DELETE' '/v1/jobs/t59-api' $apiToken $null
+    $gone = ApiCall 'GET' '/v1/jobs/t59-api' $apiToken $null
+    $repost = ApiCall 'POST' '/v1/jobs' $apiToken @{ id = 't59-api'; adapter = 'fake'; mode = 'readonly'; prompt = 'hello api'; cwd = $work }
+    RunRunner
+    $get61 = ApiCall 'GET' '/v1/jobs/t59-api' $apiToken $null
+    $st61 = if ($get61.code -eq 200) { $get61.body | ConvertFrom-Json } else { $null }
+    $out61 = ApiCall 'GET' '/v1/jobs/t59-api/output' $apiToken $null
+    $delDone = ApiCall 'DELETE' '/v1/jobs/t59-api' $apiToken $null
+    Check 'T61 API lifecycle (delete queued, repost, real drain, status+output served, delete finished = 409)' ($del.code -eq 200 -and $gone.code -eq 404 -and $repost.code -eq 202 -and $st61 -and $st61.state -eq 'completed' -and $out61.code -eq 200 -and $out61.body -match 'hello api' -and $delDone.code -eq 409) "del=$($del.code) gone=$($gone.code) repost=$($repost.code) state=$($st61.state) out=$($out61.code) delDone=$($delDone.code)"
+
+    # T62 - health through the API reflects the runner's record.
+    $h = ApiCall 'GET' '/v1/health' $apiToken $null
+    $hj = if ($h.code -eq 200) { $h.body | ConvertFrom-Json } else { $null }
+    Check 'T62 API health serves the bridge health record' ($h.code -eq 200 -and $hj -and $hj.integrityOk -eq $true) "code=$($h.code) integrityOk=$($hj.integrityOk)"
+
+    # T63 - the jobs list carries the drained job.
+    $list = ApiCall 'GET' '/v1/jobs' $apiToken $null
+    Check 'T63 API jobs list includes the completed job' ($list.code -eq 200 -and $list.body -match 't59-api' -and $list.body -match 'completed') "code=$($list.code)"
+
+    # T64 - the API script is under the integrity manifest: tampering
+    # with the installed copy makes the runner refuse (the queued job
+    # does not run; health record integrityOk=false); restoring the
+    # file and re-recording the manifest returns the bridge to service
+    # (the same job drains to completion; health integrityOk=true).
+    # Both legs run with a real job queued: the runner writes the
+    # health record on refusal and on adapter preflight only, so an
+    # empty successful drain would leave the refusal record in place
+    # (the first version of this test asserted on that stale record -
+    # a harness defect, not a runner one).
+    $apiScriptPath = Join-Path $bridge 'sessionbridge-api.ps1'
+    $apiOrig = [IO.File]::ReadAllBytes($apiScriptPath)
+    PostJob @{ id = 't64-integrity'; adapter = 'fake'; mode = 'readonly'; prompt = 'integrity probe'; cwd = $work }
+    [IO.File]::WriteAllBytes($apiScriptPath, $apiOrig + [byte]0x20)
+    RunRunner
+    $healthBad = [IO.File]::ReadAllText((Join-Path (Join-Path $bridge 'outbox') '_bridge-health.json'), $utf8) | ConvertFrom-Json
+    $tamperQueued = Test-Path (Join-Path (Join-Path $bridge 'inbox') 't64-integrity.json')
+    $tamperNoStatus = -not (Test-Path (Join-Path (Join-Path $bridge 'outbox') 't64-integrity.status.json'))
+    [IO.File]::WriteAllBytes($apiScriptPath, $apiOrig)
+    Write-Manifest
+    RunRunner
+    $healthGood = [IO.File]::ReadAllText((Join-Path (Join-Path $bridge 'outbox') '_bridge-health.json'), $utf8) | ConvertFrom-Json
+    $st64 = GetStatus 't64-integrity'
+    Check 'T64 API script is integrity-covered (tamper refuses with the job unrun, restore returns the bridge to service)' ($healthBad.integrityOk -eq $false -and $tamperQueued -and $tamperNoStatus -and $healthGood.integrityOk -eq $true -and $st64.state -eq 'completed') "tampered=$($healthBad.integrityOk) queued=$tamperQueued noStatus=$tamperNoStatus restored=$($healthGood.integrityOk) jobState=$($st64.state)"
+} finally {
+    if ($apiProc -and -not $apiProc.HasExited) { Stop-Process -Id $apiProc.Id -Force -ErrorAction SilentlyContinue }
+}
+
+# T65 - closing-audit regression block (Blocker B1 + Minor m11): a
+# SECOND service instance against a FRESH, empty bridge root - the
+# state every real install starts in, which the shared test root can
+# never produce. Asserts the list endpoint's array shape at zero and
+# one job (B1: empty serialized to a 500, one item to a bare object),
+# the edge refusals T60 does not reach, and the token-missing startup
+# refusal.
+$apiRoot2 = Join-Path $work 'bridge-api2'
+foreach ($d in @($apiRoot2, (Join-Path $apiRoot2 'inbox'), (Join-Path $apiRoot2 'outbox'))) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
+Copy-Item (Join-Path (Join-Path $repo 'windows') 'sessionbridge-api.ps1') (Join-Path $apiRoot2 'sessionbridge-api.ps1')
+$cfg2 = [ordered]@{ api = [ordered]@{ enabled = $true; port = 18735; bind = 'loopback'; fireOnSubmit = $false; runnerTask = 'SessionBridge' } }
+[IO.File]::WriteAllText((Join-Path $apiRoot2 'sessionbridge.config.json'), ($cfg2 | ConvertTo-Json -Depth 5), $utf8)
+$apiToken2 = 'c' * 64
+[IO.File]::WriteAllText((Join-Path $apiRoot2 'api.token'), $apiToken2, $utf8)
+function ApiCall2($method, $path, $tok, $rawBody) {
+    $bodyFile = Join-Path $work 'api2-body.tmp'
+    $args = @('-s', '-X', $method, '-o', $bodyFile, '-w', '%{http_code}')
+    if ($null -ne $tok) { $args += @('-H', "Authorization: Bearer $tok") }
+    if ($null -ne $rawBody) {
+        $reqFile = Join-Path $work 'api2-req.tmp'
+        [IO.File]::WriteAllText($reqFile, $rawBody, $utf8)
+        $args += @('-H', 'Content-Type: application/json', '--data-binary', "@$reqFile")
+    }
+    $args += "http://127.0.0.1:18735$path"
+    $code = & $curlExe @args
+    $body = if (Test-Path $bodyFile) { [IO.File]::ReadAllText($bodyFile, $utf8) } else { '' }
+    return @{ code = [int]$code; body = $body }
+}
+$apiProc2 = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', ('"' + (Join-Path $apiRoot2 'sessionbridge-api.ps1') + '"')) -PassThru -NoNewWindow
+try {
+    $up2 = $false
+    for ($i = 0; $i -lt 60 -and -not $up2; $i++) {
+        Start-Sleep -Milliseconds 500
+        try { $probe = ApiCall2 'GET' '/v1/health' $null $null; $up2 = ($probe.code -eq 401) } catch {}
+    }
+    $empty = ApiCall2 'GET' '/v1/jobs' $apiToken2 $null
+    $one = ApiCall2 'POST' '/v1/jobs' $apiToken2 '{"id":"t65-one","adapter":"fake","mode":"readonly","prompt":"x"}'
+    $listOne = ApiCall2 'GET' '/v1/jobs' $apiToken2 $null
+    $listParsed = $null
+    try { $listParsed = @($listOne.body | ConvertFrom-Json) } catch {}
+    $badJson = ApiCall2 'POST' '/v1/jobs' $apiToken2 '{not json'
+    $noAdapter = ApiCall2 'POST' '/v1/jobs' $apiToken2 '{"id":"t65-noadapter","mode":"readonly","prompt":"x"}'
+    $dotdot = ApiCall2 'POST' '/v1/jobs' $apiToken2 '{"id":"..","adapter":"fake","mode":"readonly","prompt":"x"}'
+    $tooBig = ApiCall2 'POST' '/v1/jobs' $apiToken2 ('{"id":"t65-big","adapter":"fake","mode":"readonly","prompt":"' + ('x' * 2200000) + '"}')
+    Check 'T65 fresh-root API (empty list is [], one job is a 1-element array, malformed/missing-field/dotdot = 400, oversized = 413)' ($up2 -and $empty.code -eq 200 -and $empty.body.Trim() -eq '[]' -and $one.code -eq 202 -and $listOne.code -eq 200 -and $listParsed.Count -eq 1 -and $listParsed[0].id -eq 't65-one' -and $listParsed[0].state -eq 'queued' -and $badJson.code -eq 400 -and $noAdapter.code -eq 400 -and $dotdot.code -eq 400 -and $tooBig.code -eq 413) "up=$up2 empty=$($empty.code)/$($empty.body.Trim()) one=$($one.code) listCount=$($listParsed.Count) badJson=$($badJson.code) noAdapter=$($noAdapter.code) dotdot=$($dotdot.code) tooBig=$($tooBig.code)"
+} finally {
+    if ($apiProc2 -and -not $apiProc2.HasExited) { Stop-Process -Id $apiProc2.Id -Force -ErrorAction SilentlyContinue }
+}
+# Token-missing startup refusal (same fresh root, token removed): the
+# service must exit and never answer.
+Remove-Item (Join-Path $apiRoot2 'api.token') -Force
+$apiProc3 = Start-Process -FilePath $pwshExe -ArgumentList @('-NoProfile', '-File', ('"' + (Join-Path $apiRoot2 'sessionbridge-api.ps1') + '"')) -PassThru -NoNewWindow
+try {
+    $exited = $apiProc3.WaitForExit(15000)
+    $answered = $false
+    if (-not $exited) { try { $probe3 = ApiCall2 'GET' '/v1/health' $apiToken2 $null; $answered = ($probe3.code -ne 0) } catch {} }
+    Check 'T66 API refuses to start without api.token (exits, never serves)' ($exited -and -not $answered) "exited=$exited answered=$answered"
+} finally {
+    if ($apiProc3 -and -not $apiProc3.HasExited) { Stop-Process -Id $apiProc3.Id -Force -ErrorAction SilentlyContinue }
+}
 
 $passed = @($results | Where-Object { $_.ok }).Count
 Write-Output ("== {0}/{1} tests passed ==" -f $passed, $results.Count)

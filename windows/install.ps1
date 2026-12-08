@@ -13,7 +13,13 @@
 param(
     [string]$TargetRoot = (Join-Path $env:USERPROFILE 'session-bridge'),
     [string]$TaskName = 'SessionBridge',
-    [int]$TickMinutes = 15
+    [int]$TickMinutes = 15,
+    # -WithApi also installs the client API service (docs/api.md): its
+    # script joins the integrity manifest, a bearer token is generated
+    # into api.token (never overwritten), and a second scheduled task
+    # runs the listener in the same interactive session.
+    [switch]$WithApi,
+    [string]$ApiTaskName = 'SessionBridgeApi'
 )
 $ErrorActionPreference = 'Stop'
 $repoWindows = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -30,6 +36,14 @@ if (-not ([IO.Path]::GetFullPath($TargetRoot).TrimEnd('\').StartsWith($profileRo
 }
 
 Copy-Item (Join-Path $repoWindows 'sessionbridge.ps1') (Join-Path $TargetRoot 'sessionbridge.ps1') -Force
+# The API script is copied UNCONDITIONALLY, like the runner and the
+# adapters (audit M2): the manifest pins whatever file sits in the
+# target, so install must refresh its bytes in the same run that pins
+# them - copying only under -WithApi blessed stale or tampered bytes
+# on the next plain re-install. The script alone exposes nothing: it
+# never runs without its task (-WithApi) and refuses to start unless
+# api.enabled is true in the config.
+Copy-Item (Join-Path $repoWindows 'sessionbridge-api.ps1') (Join-Path $TargetRoot 'sessionbridge-api.ps1') -Force
 Get-ChildItem (Join-Path $repoRoot 'adapters') -Filter *.json | Where-Object { $_.Name -notlike '*.example.json' } | ForEach-Object {
     Copy-Item $_.FullName (Join-Path $TargetRoot (Join-Path 'adapters' $_.Name)) -Force
 }
@@ -45,7 +59,9 @@ if (-not (Test-Path $configPath)) {
 # Record the integrity manifest: one SHA-256 per covered file (runner,
 # config, every installed adapter). Re-run this installer after editing any
 # of them - the runner refuses to run while the manifest is stale.
-$covered = @('sessionbridge.ps1', 'sessionbridge.config.json') + @(
+$covered = @('sessionbridge.ps1', 'sessionbridge.config.json')
+if (Test-Path (Join-Path $TargetRoot 'sessionbridge-api.ps1')) { $covered += 'sessionbridge-api.ps1' }
+$covered += @(
     Get-ChildItem (Join-Path $TargetRoot 'adapters') -Filter *.json | Sort-Object Name | ForEach-Object { 'adapters/' + $_.Name })
 $manifestLines = foreach ($rel in $covered) {
     $full = Join-Path $TargetRoot ($rel -replace '/', '\')
@@ -75,6 +91,41 @@ $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive
 $settings  = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
     -ExecutionTimeLimit (New-TimeSpan -Hours 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger @($logon, $tick) -Principal $principal -Settings $settings -Force | Out-Null
+
+if ($WithApi) {
+    # Bearer token: generated once, never overwritten by a re-install
+    # (rotating it is a deliberate act - replace the file, restart the
+    # API task). The value is NOT printed here; it lives in api.token
+    # and the owner reads it from there.
+    $tokenPath = Join-Path $TargetRoot 'api.token'
+    if (-not (Test-Path $tokenPath)) {
+        $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+        $buf = New-Object byte[] 32
+        $rng.GetBytes($buf)
+        $tokenHex = -join ($buf | ForEach-Object { $_.ToString('x2') })
+        [IO.File]::WriteAllText($tokenPath, $tokenHex, $utf8)
+        Write-Output "generated API bearer token at $tokenPath (read it from that file; it is not printed here)"
+    } else {
+        Write-Output "existing API token kept at $tokenPath"
+    }
+    $apiPath = Join-Path $TargetRoot 'sessionbridge-api.ps1'
+    if (Test-Path $conhost) {
+        $apiAction = New-ScheduledTaskAction -Execute $conhost -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$apiPath`""
+    } else {
+        $apiAction = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$apiPath`""
+    }
+    $apiSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
+        -ExecutionTimeLimit (New-TimeSpan -Days 3650) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    # Logon trigger ONLY (audit m4): the service is long-running, so it
+    # needs no tick - and with the shared 15-minute tick, an installed-
+    # but-not-yet-enabled API (the documented install order) would exit
+    # 1 at every tick forever, churning api.log. RestartCount covers an
+    # in-session crash; the next logon covers the rest.
+    Register-ScheduledTask -TaskName $ApiTaskName -Action $apiAction -Trigger @($logon) -Principal $principal -Settings $apiSettings -Force | Out-Null
+    Write-Output "  api task    : $ApiTaskName (same session; enable it in sessionbridge.config.json under `"api`": { `"enabled`": true, ... })"
+    Write-Output "                if api.log reports a listen failure, run the netsh urlacl command it names once from an elevated prompt"
+}
 
 Write-Output ""
 Write-Output "SessionBridge installed:"

@@ -82,6 +82,11 @@ Get-Content "$env:USERPROFILE\session-bridge\outbox\smoke-001.out.txt"
 Full walkthrough, troubleshooting, and uninstall: **[docs/install.md](docs/install.md)**.
 Connecting a client from another machine: **[docs/setup.md](docs/setup.md)**.
 Connecting over Tailscale (the tailnet option): **[docs/tailscale.md](docs/tailscale.md)**.
+Submitting jobs over HTTP instead of files (0.5.0): install with
+`-WithApi` and see **[docs/api.md](docs/api.md)** — a bearer-token
+client API (`POST /v1/jobs`, status, output, health) over loopback or
+the tailnet, for orchestrators like Mari; the file contract above
+remains the bridge's local shape underneath it.
 
 ## Adapters
 
@@ -191,10 +196,12 @@ the ability to believe their output.
 
 ## Project status
 
-Pre-1.0. **Windows is the supported platform for 0.4.0** — Windows 10/11,
+Pre-1.0. **Windows is the supported platform for 0.5.0** — Windows 10/11,
 PowerShell 5.1, the shipped `windows\install.ps1`; every verification claim
-in this repo (the test suite on real Windows, the live adapter round trips)
-was earned there. **macOS and Linux are not yet supported: no installers
+in this repo (the test suite on real Windows, the live adapter round trips,
+and the client API's live loopback and cross-machine tailnet round trips)
+was earned there. 0.5.0 adds the opt-in client API
+([docs/api.md](docs/api.md)) on top of the verified 0.4.0 core. **macOS and Linux are not yet supported: no installers
 are shipped for them and nothing on those platforms is live-verified.** The
 launcher sketches in [docs/customization.md](docs/customization.md)
 (LaunchAgent, systemd --user) are extension points for builders, not a
@@ -209,7 +216,11 @@ directions, the parallel-drain exactly-once probes at the shipped
 dial of 5, and the 0.4.0 guards: ambient-isolation deny enumeration and
 its precedence over a project allow, the model and tool ceilings,
 missing-config and legacy-manifest refusal, the Win32 prompt-length
-guard, and retention count caps — with no real AI CLI needed.
+guard, and retention count caps — plus the 0.5.0 API tests: real-HTTP
+auth refusals, the submit/drain/status/output lifecycle, edge
+rejections, integrity coverage of the service script, and the list
+endpoint's array shape against a fresh, empty bridge root — with no
+real AI CLI needed.
 
 ## License
 
