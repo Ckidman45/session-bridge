@@ -44,12 +44,67 @@ be weak:
   you did not write.
 - A configurable **mode ceiling** is the *owner's* dial. The shipped example
   config sets it to the read-only mode, but the owner may set it to any
-  tier (or an adapter-specific mode name), or to `none` / omitted — **no
-  ceiling at all**, in which case any mode an adapter defines is available
-  to any job that declares it. When a ceiling is set, jobs above it are
-  rejected, and the rejection record still states the mode the job asked
-  for. Safety here comes from explicitness, not restriction: every status
-  record states the mode the job ran (or asked to run) at.
+  tier (or an adapter-specific mode name), or to `none` / omitted *in a
+  present config* — **no ceiling at all**, in which case any mode an
+  adapter defines is available to any job that declares it. When a ceiling
+  is set, jobs above it are rejected, and the rejection record still states
+  the mode the job asked for. Safety here comes from explicitness, not
+  restriction: every status record states the mode the job ran (or asked
+  to run) at. **A missing config file is never an implicit "no ceiling":**
+  since 0.4.0 the runner refuses to run without a config (the installer
+  always seeds one), so ceilings can only be removed deliberately, in
+  writing, inside a present config.
+- **Ambient CLI-config isolation (0.4.0).** For adapters that declare an
+  isolation surface (today: Claude Code), every run is isolated from the
+  *user's* ambient CLI configuration: the runner passes a bridge-owned
+  `--settings` file, restricts setting sources to `project,local` (the
+  user source — which carries the owner's interactive grants — is never
+  loaded), and applies `--strict-mcp-config` with a bridge-owned MCP
+  config: empty by default; when the job declares MCP tools, a per-job
+  config filtered to *only the declared servers*, copied from the
+  project `.mcp.json` / user config (a declared server defined in
+  neither keeps the empty config — the tools are unavailable, never a
+  silent widening to every configured server). When a job
+  declares **`allowedTools`**, the bridge-owned settings file's
+  `permissions.deny` enumerates every known tool the job did *not*
+  declare — and deny beats allow across all sources in Claude Code's
+  precedence, so a project allow-rule cannot widen a job past its
+  declared set. Declared tools are validated against the adapter's known
+  tool list and the owner's `toolCeiling` config dial; when a job
+  declares no `allowedTools` but a `toolCeiling` is set, the ceiling
+  itself becomes the deny basis, so omitting the declaration cannot
+  defeat the owner's cap. Every status
+  record states the isolation applied and the deny list in force. The
+  residues of this isolation are listed under "What it does not protect
+  against" — they are real, and they are recorded per-run, not hidden.
+- A configurable **model ceiling** (0.4.0) bounds model cost the same way:
+  adapters that declare ranked model aliases (`modelRanks`) reject jobs
+  naming a model above the owner's `modelCeiling` dial (default
+  `sonnet`) before the CLI runs. A job that declares *no* model is also
+  checked against the project settings' own `model` pin (the project
+  sources are loaded for isolation adapters, so an over-ceiling pin
+  would otherwise spend silently); the CLI's built-in default, with no
+  project pin, remains the owner's global choice and is not bounded by
+  the dial.
+- Status and artifact writes are **reader-tolerant** (0.4.0): the atomic
+  write retries with backoff and falls back to an in-place overwrite, so
+  a client polling a status file cannot silently destroy the run's
+  outcome record; a final status that still cannot be written is logged
+  as a `WRITE FAILURE` and preserved under `outbox\_dropped-status\`.
+- Retention is bounded by **age and count** (0.4.0): each tree (done,
+  archive, outbox) is also pruned to a configured maximum file count.
+- **Console suppression** (0.4.0): the scheduled task's action runs the
+  runner under `conhost.exe --headless` where available, and the
+  runner's process capture inherits that headless console — a drain
+  opens no visible windows on the logged-in desktop (proven with a
+  window-event watcher on a real Windows host). Where `conhost.exe` is
+  absent the installer falls back to a plain action and warns; the
+  bridge still works, but job processes may flash console windows.
+- The health record **pins what ran** (0.4.0): it carries the runner and
+  config SHA-256 hashes alongside the active dials. On the
+  missing-config refusal record (H4) the config hash is null — there is
+  no file to hash; that record's `configOk` flag and error text carry
+  the refusal.
 - Drains execute up to `maxConcurrency` jobs in parallel (**default 5**;
   set 1 for serial). Parallelism does not weaken at-most-once: claims are
   taken serially, in inbox order, as one atomic check-and-append per id
@@ -117,9 +172,12 @@ be weak:
   tamper-evidence against accidents and drift — anyone who can write the
   bridge root can also re-record the manifest (that is the installer's normal
   job), so it does not protect against a writer to the root.
-- A malformed config fails closed: the runner logs the error, records it in
-  the health file, and refuses to run — it never silently falls back to
-  default policy.
+- A malformed **or missing** config fails closed: the runner logs the
+  error, records it in the health file, and refuses to run — it never
+  silently falls back to default policy, and a deleted config never
+  silently removes the ceilings. A legacy single-hash integrity manifest
+  is likewise refused (it covered only the runner); re-running the
+  installer records the full manifest.
 - Every run leaves an audit trail: the exact prompt, stdout/stderr, and a
   structured status record with the job's author/charter provenance fields.
   That trail is retained in the outbox (readable by anyone with access to
@@ -136,23 +194,30 @@ be weak:
   decide who can *ask*, and anyone who can ask can spend your CLI quota and
   read whatever the CLI can read. The threat model is unchanged by every
   dial in this document.
-- **The CLI's own configuration in the job's `cwd`.** A job's mode bounds
-  what the *bridge* asks the CLI to do; it does not sandbox the CLI, and
-  config files resident in the working directory are part of the CLI's own
-  surface — they apply to bridge jobs exactly as they apply to interactive
-  runs, at every mode. For Claude Code that means project
-  `.claude/settings.json` / `.claude/settings.local.json` **allow-rules**
-  (which can pre-approve tool calls the mode would otherwise gate),
-  **hooks** (which execute shell commands on CLI events), and `.mcp.json`
-  **MCP servers** (which the CLI launches as processes). Equivalently:
-  Codex reads its `config.toml` / project `.codex/` configuration,
-  including MCP servers and approval defaults; Gemini CLI reads
-  `.gemini/settings.json`, including MCP servers; OpenCode reads
-  `opencode.json`, including its permission rules and MCP servers. A
-  `readonly` job run in a directory whose config pre-approves edits or
-  defines hooks is not, in fact, read-only — review a directory's CLI
-  config before pointing jobs at it, the same as you would before running
-  the CLI there yourself.
+- **The CLI's own configuration in the job's `cwd` — the bounded part and
+  the residue.** A job's mode bounds what the *bridge* asks the CLI to do;
+  it does not sandbox the CLI. Since 0.4.0, for Claude Code the bridge
+  *bounds* the project config surface: project allow-rules cannot widen a
+  job that declares `allowedTools` past its declared set (deny beats
+  allow), and `.mcp.json` servers load only when the job declares MCP
+  tools — and then only the declared servers, through the bridge's
+  filtered strict config. Two residues stand, and both are recorded on every status
+  record: **(1) hooks** — shell commands defined in project
+  `.claude/settings(.local).json` execute on CLI events; no Claude Code
+  machinery bounds them short of not loading project sources at all,
+  which the bridge does not do (project sources also carry legitimate
+  non-permission configuration); **(2) jobs that declare no
+  `allowedTools`** get a deny enumeration only when the owner set a
+  `toolCeiling` (the ceiling becomes the basis); with no ceiling set,
+  workspace allow-rules govern tool approval under the declared
+  permission mode, exactly as in an interactive run. For the other adapters there is no equivalent
+  machinery today: Codex reads its `config.toml` / project `.codex/`
+  configuration, including MCP servers and approval defaults; Gemini CLI
+  reads `.gemini/settings.json`, including MCP servers; OpenCode reads
+  `opencode.json`, including its permission rules and MCP servers — all
+  unbounded by the job's mode. Review a directory's CLI config before
+  pointing jobs at it, the same as you would before running the CLI
+  there yourself.
 - **Prompt content.** A read-only-*mode* job still sends its prompt to a model
   with your CLI account. Prompts you did not write can waste quota, and a CLI's
   read-only mode is the vendor's enforcement, not ours.

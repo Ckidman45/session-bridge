@@ -20,6 +20,22 @@
 #   orphan: the next drain detects it (the recorded cliPid, or a fresh
 #   pid-less 'running' status inside its timeout window) and defers
 #   same-id work until it exits - the bridge never kills an orphan.
+# - Ambient CLI-config isolation (0.4.0, H1 - the fleet Quill Bridge F1
+#   pattern): an adapter may declare isolation.kind 'claude-settings' with
+#   its CLI's known tool list. Every run of such an adapter passes a
+#   bridge-owned --settings file, --setting-sources project,local (the
+#   user source is never loaded; project/local hooks still execute -
+#   see SECURITY.md), and --strict-mcp-config with a
+#   bridge-owned empty MCP config unless the job declares MCP tools.
+#   When the job declares allowedTools, the settings file's
+#   permissions.deny enumerates every known tool it did NOT declare -
+#   deny beats allow across all sources in Claude's precedence, so a
+#   workspace allow-rule cannot widen a job past its declared set.
+#   Residue, stated honestly: hooks defined in project settings still
+#   load (no Claude machinery bounds them short of dropping project
+#   sources entirely), and a permissionMode-only job (no allowedTools)
+#   gets no deny enumeration. Both are recorded per-run in the status
+#   (isolation / settingsDeny) and in SECURITY.md.
 # - Jobs are at-most-once, claimed by CONTENT HASH (content-hash claiming
 #   ported from AgyBridge v2.2; claim-set persistence added by the GAP-B4
 #   Improvement Loop, runner 0.2.3): every status records the job file's
@@ -45,15 +61,16 @@ $logFile    = Join-Path $root 'runner.log'
 $lockFile   = Join-Path $root 'bridge.lock'
 $hashFile   = Join-Path $root 'sessionbridge.expected.sha256'
 $healthFile = Join-Path $outbox '_bridge-health.json'
+$bridgeMcpFile = Join-Path $root 'bridge-mcp-empty.json'
 $configFile = Join-Path $root 'sessionbridge.config.json'
 $utf8       = New-Object Text.UTF8Encoding($false)
 $runnerPathSelf = $MyInvocation.MyCommand.Path
-$RUNNER_VERSION = '0.3.2'
+$RUNNER_VERSION = '0.4.0'
 
 $ID_PATTERN    = '^[A-Za-z0-9._\-]+$'
 $MODEL_PATTERN = '^[A-Za-z0-9._][A-Za-z0-9._\-/]*$'
 $VALUE_PATTERN = '^[A-Za-z0-9._\-]+$'
-$KNOWN_FIELDS  = @('id','adapter','prompt','cwd','mode','model','effort','timeoutSec','author','charter','requestedBy')
+$KNOWN_FIELDS  = @('id','adapter','prompt','cwd','mode','model','effort','timeoutSec','author','charter','requestedBy','allowedTools')
 $MODE_RANK     = @{ 'readonly' = 0; 'accept-edits' = 1; 'auto' = 2 }
 
 # ---- Config (sessionbridge.config.json; every key optional) ----
@@ -66,6 +83,19 @@ $cfg = @{
     # a config that omits the key, or sets it to null / 'none' / 'open',
     # runs with no ceiling. See docs/customization.md.
     modeCeiling        = $null
+    # modelCeiling (0.4.0, H5 - fleet v4.3 pattern): ranked-alias ceiling
+    # for adapters that declare modelRanks. Default 'sonnet' when a config
+    # file is present; set to null / 'none' / 'open' in a PRESENT config
+    # to disable it deliberately. A MISSING config file is a hard error
+    # (see below), never a silent removal of any ceiling.
+    modelCeiling       = 'sonnet'
+    # toolCeiling (0.4.0, H6): the owner's cap on per-job allowedTools for
+    # adapters with a known tool list - an array of tool base names, or
+    # '*' for every known tool. $null = no tool ceiling.
+    toolCeiling        = $null
+    retentionDoneMaxFiles    = 1000
+    retentionArchiveMaxFiles = 1000
+    retentionOutboxMaxFiles  = 1000
     maxConcurrency     = 5
     allowedCwdRoots    = @($env:USERPROFILE)
     maxJobsPerDrain    = 10
@@ -80,6 +110,12 @@ $cfg = @{
     outputCapBytes     = 52428800
 }
 $configError = $null
+if (-not (Test-Path $configFile)) {
+    # H4 (0.4.0): a missing config is loss or tamper, never a legitimate
+    # open state - install.ps1 always seeds one. An owner who wants no
+    # ceilings sets them to null/'none' inside a PRESENT config.
+    $configError = 'sessionbridge.config.json is missing; refusing to run (install.ps1 seeds one - restore it; a missing config never silently removes the ceilings)'
+}
 if (Test-Path $configFile) {
     try {
         $raw = [IO.File]::ReadAllText($configFile, $utf8) | ConvertFrom-Json
@@ -90,7 +126,21 @@ if (Test-Path $configFile) {
             if ($mc -eq '' -or $mc -eq 'none' -or $mc -eq 'open' -or $mc -eq 'off' -or $mc -eq 'unlimited') { $cfg.modeCeiling = $null }
             else { $cfg.modeCeiling = $raw.modeCeiling }
         }
-        foreach ($k in @('maxJobsPerDrain','maxDrainMinutes','maxTimeoutSec','defaultTimeoutSec','minTimeoutSec','retentionDays','logRotateBytes','authProbeTimeoutSec','promptMaxChars','outputCapBytes','maxConcurrency')) {
+        if ($raw.PSObject.Properties.Name -contains 'modelCeiling') {
+            if ($null -eq $raw.modelCeiling) { $cfg.modelCeiling = $null }
+            elseif ($raw.modelCeiling -isnot [string]) { throw 'modelCeiling must be a string, null, or omitted' }
+            else {
+                $mcv = $raw.modelCeiling.Trim().ToLower()
+                if ($mcv -eq '' -or $mcv -eq 'none' -or $mcv -eq 'open' -or $mcv -eq 'off' -or $mcv -eq 'unlimited') { $cfg.modelCeiling = $null }
+                else { $cfg.modelCeiling = $raw.modelCeiling }
+            }
+        }
+        if ($null -ne $raw.toolCeiling) {
+            $tc = @($raw.toolCeiling)
+            foreach ($t in $tc) { if ($t -isnot [string]) { throw 'toolCeiling entries must be strings' } }
+            $cfg.toolCeiling = @($tc | ForEach-Object { [string]$_ })
+        }
+        foreach ($k in @('maxJobsPerDrain','maxDrainMinutes','maxTimeoutSec','defaultTimeoutSec','minTimeoutSec','retentionDays','logRotateBytes','authProbeTimeoutSec','promptMaxChars','outputCapBytes','maxConcurrency','retentionDoneMaxFiles','retentionArchiveMaxFiles','retentionOutboxMaxFiles')) {
             if ($null -ne $raw.$k) {
                 $v = $raw.$k
                 if ($v -isnot [int] -and $v -isnot [long] -and $v -isnot [double]) { throw "$k must be a number" }
@@ -108,6 +158,9 @@ if (Test-Path $configFile) {
 }
 if (-not $configError) {
     if ($null -ne $cfg.modeCeiling -and ([string]$cfg.modeCeiling) -notmatch '^[A-Za-z0-9._\-]+$') { $configError = "modeCeiling '$($cfg.modeCeiling)' contains unsafe characters (use readonly, accept-edits, auto, an adapter mode name, or none/open for no ceiling)" }
+    elseif ($null -ne $cfg.modelCeiling -and ([string]$cfg.modelCeiling) -notmatch '^[A-Za-z0-9._\-]+$') { $configError = "modelCeiling '$($cfg.modelCeiling)' contains unsafe characters (use a ranked model alias from the adapter, or none/open for no ceiling)" }
+    elseif ($null -ne $cfg.toolCeiling -and @($cfg.toolCeiling | Where-Object { $_ -ne '*' -and $_ -notmatch '^[A-Za-z0-9_\-]+$' }).Count -gt 0) { $configError = 'toolCeiling entries must be tool base names or *' }
+    elseif ([int]$cfg.retentionDoneMaxFiles -lt 1 -or [int]$cfg.retentionArchiveMaxFiles -lt 1 -or [int]$cfg.retentionOutboxMaxFiles -lt 1) { $configError = 'retention count caps must be at least 1' }
     elseif ([int]$cfg.maxConcurrency -lt 1 -or [int]$cfg.maxConcurrency -gt 32) { $configError = 'maxConcurrency must be between 1 and 32' }
     elseif ([int]$cfg.maxJobsPerDrain -lt 1 -or [int]$cfg.maxDrainMinutes -lt 1 -or [int]$cfg.minTimeoutSec -lt 1 -or
             [int]$cfg.maxTimeoutSec -lt [int]$cfg.minTimeoutSec -or [int]$cfg.defaultTimeoutSec -lt 1 -or
@@ -115,10 +168,12 @@ if (-not $configError) {
             [int]$cfg.promptMaxChars -lt 1 -or [int64]$cfg.outputCapBytes -lt 1024) { $configError = 'one or more numeric config values are out of range' }
 }
 if ($configError) {
-    try { Add-Content -Path $logFile -Value ("{0}Z CONFIG ERROR: {1}; refusing to run (fix or delete sessionbridge.config.json)" -f (Get-Date).ToUniversalTime().ToString('s'), $configError) -Encoding UTF8 } catch {}
+    try { Add-Content -Path $logFile -Value ("{0}Z CONFIG ERROR: {1}; refusing to run (restore the missing file or fix its contents; see SECURITY.md)" -f (Get-Date).ToUniversalTime().ToString('s'), $configError) -Encoding UTF8 } catch {}
     try {
         if (-not (Test-Path $outbox)) { New-Item -ItemType Directory -Path $outbox | Out-Null }
-        $healthJson = ([ordered]@{ checkedAt = (Get-Date).ToUniversalTime().ToString('o'); runnerVersion = $RUNNER_VERSION; integrityOk = $null; configOk = $false; maxConcurrency = [int]$cfg.maxConcurrency; modeCeiling = $cfg.modeCeiling; adapters = @{}; detail = "config error: $configError" } | ConvertTo-Json -Depth 5)
+        $cfgHashEarly = $null; try { if (Test-Path $configFile) { $cfgHashEarly = (Get-FileHash $configFile -Algorithm SHA256).Hash.ToLower() } } catch {}
+        $runHashEarly = $null; try { $runHashEarly = (Get-FileHash $runnerPathSelf -Algorithm SHA256).Hash.ToLower() } catch {}
+        $healthJson = ([ordered]@{ checkedAt = (Get-Date).ToUniversalTime().ToString('o'); runnerVersion = $RUNNER_VERSION; integrityOk = $null; configOk = $false; maxConcurrency = [int]$cfg.maxConcurrency; modeCeiling = $cfg.modeCeiling; modelCeiling = $cfg.modelCeiling; toolCeiling = $cfg.toolCeiling; runnerSha256 = $runHashEarly; configSha256 = $cfgHashEarly; adapters = @{}; detail = "config error: $configError" } | ConvertTo-Json -Depth 5)
         [IO.File]::WriteAllText($healthFile, $healthJson, $utf8)
     } catch {}
     exit 1
@@ -129,10 +184,61 @@ function Log($msg) {
     Add-Content -Path $logFile -Value ("{0}Z {1}" -f (Get-Date).ToUniversalTime().ToString('s'), $msg) -Encoding UTF8
 }
 
+# Reader-tolerant durable write (0.4.0, H7 - ported from AgyBridge v3.3):
+# retries the replace with backoff (a reader polling the destination on
+# Windows can hold it open without delete-sharing), tries an in-place
+# overwrite through a share-read/write/delete handle on each attempt,
+# removes the temp file on every path, and THROWS on ultimate failure -
+# never fails silently.
+$WRITE_ATOMIC_ATTEMPTS = 10
 function WriteAtomic($path, $text) {
     $tmp = "$path.tmp$PID"
-    [IO.File]::WriteAllText($tmp, $text, $utf8)
-    Move-Item $tmp $path -Force
+    $bytes = $utf8.GetBytes($text)
+    $lastErr = $null
+    try {
+        for ($attempt = 1; $attempt -le $WRITE_ATOMIC_ATTEMPTS; $attempt++) {
+            try {
+                [IO.File]::WriteAllBytes($tmp, $bytes)
+                Move-Item $tmp $path -Force -ErrorAction Stop
+                return
+            } catch { $lastErr = $_ }
+            try {
+                if (Test-Path $path) {
+                    $fs = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+                    try { $fs.SetLength(0); $fs.Write($bytes, 0, $bytes.Length); $fs.Flush() } finally { $fs.Close(); $fs.Dispose() }
+                    return
+                }
+            } catch { $lastErr = $_ }
+            if ($attempt -lt $WRITE_ATOMIC_ATTEMPTS) { Start-Sleep -Milliseconds ([Math]::Min(150 * $attempt, 1200)) }
+        }
+        throw "WriteAtomic: could not write $path after $WRITE_ATOMIC_ATTEMPTS attempts (last error: $($lastErr.Exception.Message))"
+    } finally {
+        try { if (Test-Path $tmp) { Remove-Item $tmp -Force -ErrorAction Stop } } catch {}
+    }
+}
+
+function Get-FileSha256($path) {
+    try { if (Test-Path $path) { return (Get-FileHash $path -Algorithm SHA256).Hash.ToLower() } } catch {}
+    return $null
+}
+
+# Final-status write with dropped-record preservation (H7): on ultimate
+# failure the outcome is logged loudly (WRITE FAILURE) and the record is
+# preserved under outbox\_dropped-status\ - the claims file, written from
+# the run outcome, is the cross-check source.
+function WriteStatusDurable($id, $fields) {
+    $json = $fields | ConvertTo-Json -Depth 5
+    try { WriteAtomic (Join-Path $outbox "$id.status.json") $json; return }
+    catch {
+        $msg = $_.Exception.Message
+        try { Log "WRITE FAILURE job $id`: final status write failed ($msg); the record is preserved in outbox\_dropped-status" } catch {}
+        try {
+            $dropDir = Join-Path $outbox '_dropped-status'
+            if (-not (Test-Path $dropDir)) { New-Item -ItemType Directory -Path $dropDir -Force | Out-Null }
+            $dropPath = Join-Path $dropDir ("{0}.status.json.dropped-{1}.json" -f $id, (Get-Date).ToString('yyyyMMddHHmmss'))
+            [IO.File]::WriteAllText($dropPath, $json, $utf8)
+        } catch {}
+    }
 }
 
 function WriteStatus($id, $fields) {
@@ -234,7 +340,12 @@ function StartCapture($fileName, $argList, $stdinText, $timeoutSec, $workDir) {
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
+    # H3 (0.4.0, fleet v4.4): CreateNoWindow stays $false - a process with
+    # NO console forces every console-subsystem grandchild into a NEW
+    # visible Windows Terminal window. With $false the tree inherits the
+    # runner's console, which the scheduled task's conhost --headless
+    # action (install.ps1, fleet v4.5) keeps invisible.
+    $psi.CreateNoWindow = $false
     $proc = New-Object System.Diagnostics.Process
     $proc.StartInfo = $psi
     [void]$proc.Start()
@@ -339,11 +450,22 @@ function Complete-OneJob($ctx, $result) {
     $stderrText = $result.stderr
     if ($stdoutText.Length -gt 1000000) { $stdoutText = $stdoutText.Substring(0, 1000000) + "`n[truncated by the runner at 1000000 chars]"; $fields.warnings += 'stdout truncated at 1000000 chars in the stored artifacts' }
     if ($stderrText.Length -gt 1000000) { $stderrText = $stderrText.Substring(0, 1000000) + "`n[truncated by the runner at 1000000 chars]"; $fields.warnings += 'stderr truncated at 1000000 chars in the stored artifacts' }
-    WriteAtomic (Join-Path $outbox "$id.stdout.txt") $stdoutText
-    WriteAtomic (Join-Path $outbox "$id.stderr.txt") $stderrText
-    $combinedText = $stdoutText
-    if ($stderrText) { $combinedText += "`n--- STDERR ---`n" + $stderrText }
-    WriteAtomic (Join-Path $outbox "$id.out.txt") $combinedText
+    # Artifact writes are guarded (closing-audit BLOCKER): an uncaught
+    # throw here - the exact reader-lock fault H7 targets - would skip
+    # the final status write, leak the job lock, and abort the whole
+    # batch inside another job's try block. A failed artifact is logged
+    # loudly and recorded on the status; the final status write (the
+    # record the client acts on) still happens.
+    try {
+        WriteAtomic (Join-Path $outbox "$id.stdout.txt") $stdoutText
+        WriteAtomic (Join-Path $outbox "$id.stderr.txt") $stderrText
+        $combinedText = $stdoutText
+        if ($stderrText) { $combinedText += "`n--- STDERR ---`n" + $stderrText }
+        WriteAtomic (Join-Path $outbox "$id.out.txt") $combinedText
+    } catch {
+        $fields.warnings += "an output artifact could not be written ($($_.Exception.Message)); the final status record is unaffected"
+        try { Log "WRITE FAILURE job $id`: output artifact write failed ($($_.Exception.Message)); continuing to the final status write" } catch {}
+    }
     $fields.finishedAt = $finished.ToUniversalTime().ToString('o')
     $fields.durationSec = [math]::Round(($finished - $started).TotalSeconds, 1)
     $fields.exitCode = $result.exitCode
@@ -367,8 +489,10 @@ function Complete-OneJob($ctx, $result) {
     # between the two then leaves a 'running' status carrying this file's
     # hash, which the claim check resolves as 'interrupted' if the bytes
     # are ever delivered again - never a second execution.
-    ArchiveJobFile $ctx.jobFile
-    WriteStatus $id $fields
+    try { ArchiveJobFile $ctx.jobFile } catch { try { Log "job $id warning: could not archive the job file ($($_.Exception.Message))" } catch {} }
+    WriteStatusDurable $id $fields
+    if ($ctx.settingsFile) { try { Remove-Item $ctx.settingsFile -Force -ErrorAction SilentlyContinue } catch {} }
+    if ($ctx.mcpFile) { try { Remove-Item $ctx.mcpFile -Force -ErrorAction SilentlyContinue } catch {} }
     try { SetClaimState $id $ctx.jobHash $fields.state } catch {}
     $script:jobsRun++
     Log "job $id $($fields.state) exit=$($result.exitCode) timedOut=$($result.timedOut)"
@@ -386,7 +510,17 @@ function Complete-Batch($batch) {
             $res = PollCapture $ctx.handle
             if ($null -ne $res) {
                 $batch.Remove($ctx)
-                Complete-OneJob $ctx $res
+                # Per-job fault isolation (closing-audit BLOCKER): one
+                # job's completion failure must never abort the batch or
+                # fall into another job's catch block. The backstop
+                # cleanup mirrors Complete-OneJob's own exits.
+                try { Complete-OneJob $ctx $res }
+                catch {
+                    try { Log "job $($ctx.id) completion error: $($_.Exception.Message); the batch continues" } catch {}
+                    if ($ctx.settingsFile) { try { Remove-Item $ctx.settingsFile -Force -ErrorAction SilentlyContinue } catch {} }
+                    if ($ctx.mcpFile) { try { Remove-Item $ctx.mcpFile -Force -ErrorAction SilentlyContinue } catch {} }
+                    try { Exit-JobLock $ctx.id $ctx.execLock } catch {}
+                }
                 $progress = $true
             }
         }
@@ -713,13 +847,47 @@ function DoRetention {
     if (Test-Path $archiveDir) {
         Get-ChildItem $archiveDir -Recurse -File -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTime -lt $cutoff -and $_.Name -notlike '*.claims.json' -and $_.Name -notlike '*.claims.lock' } | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    Get-ChildItem $doneDir -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -lt $cutoff } | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+    # Count legs (0.4.0, H8 - fleet parity: age AND count): within the age
+    # window, disk use is still bounded per tree. Oldest files go first;
+    # claims files (the at-most-once authority) and '_' health/log files
+    # are exempt, exactly as in the age legs.
+    $doneFiles = @(Get-ChildItem $doneDir -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    if ($doneFiles.Count -gt [int]$cfg.retentionDoneMaxFiles) {
+        $doneFiles | Select-Object -Skip ([int]$cfg.retentionDoneMaxFiles) | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+    }
+    if (Test-Path $archiveDir) {
+        $archFiles = @(Get-ChildItem $archiveDir -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notlike '*.claims.json' -and $_.Name -notlike '*.claims.lock' } | Sort-Object LastWriteTime -Descending)
+        if ($archFiles.Count -gt [int]$cfg.retentionArchiveMaxFiles) {
+            $archFiles | Select-Object -Skip ([int]$cfg.retentionArchiveMaxFiles) | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+        }
+        # Empty-directory sweep AFTER every pruning leg, so directories
+        # emptied by the count leg are collected in the same pass.
         Get-ChildItem $archiveDir -Recurse -Directory -ErrorAction SilentlyContinue |
             Sort-Object { $_.FullName.Length } -Descending |
             Where-Object { -not (Get-ChildItem $_.FullName -Force -ErrorAction SilentlyContinue) } |
             ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
     }
-    Get-ChildItem $doneDir -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTime -lt $cutoff } | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+    $outFiles = @(Get-ChildItem $outbox -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike '_*' } | Sort-Object LastWriteTime -Descending)
+    if ($outFiles.Count -gt [int]$cfg.retentionOutboxMaxFiles) {
+        $outFiles | Select-Object -Skip ([int]$cfg.retentionOutboxMaxFiles) | ForEach-Object {
+            # A 'running' status is an orphan guard: it carries the
+            # cliPid the next drain tests before resolving the attempt,
+            # and retention runs before that drain's orphan scan.
+            # Pruning it would blind orphan detection, so it is exempt
+            # from the count leg (the age leg still archives it once it
+            # is resolved and old).
+            $skipFile = $false
+            if ($_.Name -like '*.status.json') {
+                try { $stj = [IO.File]::ReadAllText($_.FullName, $utf8) | ConvertFrom-Json; if ($stj.state -eq 'running') { $skipFile = $true } } catch {}
+            }
+            if (-not $skipFile) { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
+        }
+    }
     Set-Content -Path $marker -Value (Get-Date).ToString('o')
 }
 
@@ -764,6 +932,12 @@ function LoadAdapter($adapterId) {
     if ($a.efforts) { Assert-StringArray $a.efforts 'efforts' $adapterId }
     if ($a.versionArgs) { Assert-StringArray $a.versionArgs 'versionArgs' $adapterId }
     if ($a.authCheck -and $a.authCheck.args) { Assert-StringArray $a.authCheck.args 'authCheck.args' $adapterId }
+    if ($a.isolation -and $a.isolation.knownTools) { Assert-StringArray $a.isolation.knownTools 'isolation.knownTools' $adapterId }
+    if ($a.modelRanks) {
+        foreach ($rp in @($a.modelRanks.PSObject.Properties)) {
+            if ($rp.Value -isnot [int] -and $rp.Value -isnot [long] -and $rp.Value -isnot [double]) { throw "validation: adapter '$adapterId' is malformed (modelRanks.$($rp.Name) must be a number)" }
+        }
+    }
     # Every mode the adapter defines is validated (not just the common
     # scale): an adapter may offer modes beyond readonly/accept-edits/auto,
     # and any of them is a legitimate explicit per-job choice.
@@ -771,6 +945,95 @@ function LoadAdapter($adapterId) {
         if ($null -ne $mp.Value) { Assert-StringArray $mp.Value "modes.$($mp.Name)" $adapterId }
     }
     return $a
+}
+
+# ---- Ambient-config isolation helpers (0.4.0, H1/H6) ----
+function Get-ToolBase($tool) {
+    $t = [string]$tool
+    $ix = $t.IndexOf('(')
+    if ($ix -gt 0) { return $t.Substring(0, $ix) }
+    return $t
+}
+
+# Rank of a model name against an adapter's rank map: an exact alias
+# match, else the HIGHEST-ranked alias token appearing anywhere in the
+# name (closing audit: first-match let 'haiku-opus' resolve to haiku;
+# max-rank fails toward the ceiling, never away from it). $null when no
+# ranked token appears.
+function Get-ModelRank($model, $rankMap) {
+    $m = ([string]$model).ToLower()
+    if ($rankMap.ContainsKey($m)) { return $rankMap[$m] }
+    $best = $null
+    foreach ($tok in ($m -split '[^a-z0-9]+')) {
+        if ($tok -and $rankMap.ContainsKey($tok)) { if ($null -eq $best -or $rankMap[$tok] -gt $best) { $best = $rankMap[$tok] } }
+    }
+    return $best
+}
+
+# Filtered strict-MCP config (closing audit): when a job declares MCP
+# tools, strict mode STAYS ON with a per-job config holding ONLY the
+# declared servers, copied from the project .mcp.json and the user
+# ~/.claude.json (project wins a name clash). Returns @{ path; found } -
+# found empty when no declared server exists in either config, in which
+# case the caller keeps strict mode with the empty bridge config: the
+# declared tools are simply unavailable, never a silent widening to
+# every configured server.
+function New-JobMcpFile($id, $serverNames, $jobCwd) {
+    $servers = [ordered]@{}
+    $sources = @()
+    $proj = Join-Path $jobCwd '.mcp.json'
+    if (Test-Path $proj) { $sources += $proj }
+    $userCfg = Join-Path $HOME '.claude.json'
+    if (Test-Path $userCfg) { $sources += $userCfg }
+    foreach ($src in $sources) {
+        try {
+            $j = [IO.File]::ReadAllText($src, $utf8) | ConvertFrom-Json
+            if ($j.mcpServers) {
+                foreach ($sp in @($j.mcpServers.PSObject.Properties)) {
+                    if (($serverNames -contains $sp.Name) -and -not $servers.Contains($sp.Name)) { $servers[$sp.Name] = $sp.Value }
+                }
+            }
+        } catch {}
+    }
+    if ($servers.Count -eq 0) { return @{ path = $null; found = @() } }
+    $path = Join-Path $root ('.bridge-mcp-' + $id + '.json')
+    WriteAtomic $path (@{ mcpServers = $servers } | ConvertTo-Json -Depth 10)
+    return @{ path = $path; found = @($servers.Keys) }
+}
+
+function Get-AdapterKnownTools($adapter) {
+    if ($adapter.isolation -and $adapter.isolation.knownTools) { return @($adapter.isolation.knownTools | ForEach-Object { [string]$_ }) }
+    return $null
+}
+
+# The deny enumeration (fleet F1): every known base tool the job did NOT
+# declare. A $null tool set (a mode-only job) gets no enumeration - the
+# residue is recorded on the status, not hidden.
+function Get-SettingsDenyForAdapter($knownTools, $tools) {
+    if ($null -eq $tools) { return @{ applied = $false; deny = @() } }
+    $declaredBases = @{}
+    foreach ($t in @($tools)) { if ([string]$t -notlike 'mcp__*') { $declaredBases[(Get-ToolBase $t)] = $true } }
+    $deny = @($knownTools | Where-Object { -not $declaredBases.ContainsKey($_) })
+    return @{ applied = $true; deny = $deny }
+}
+
+function Ensure-BridgeMcpFile {
+    $mcpJson = '{"mcpServers":{}}'
+    try {
+        $cur = $null
+        if (Test-Path $bridgeMcpFile) { $cur = [IO.File]::ReadAllText($bridgeMcpFile, $utf8) }
+        if ($cur -ne $mcpJson) { WriteAtomic $bridgeMcpFile $mcpJson }
+    } catch { Log "WARNING bridge-mcp-empty.json write failed: $($_.Exception.Message)" }
+}
+
+# Per-job bridge-owned settings file (fleet F1 shape): permissions.deny
+# carries the enumeration, so a workspace source's allow for an
+# undeclared tool loses to deny in the CLI's precedence.
+function New-JobSettingsFile($id, $deny) {
+    $obj = [ordered]@{ permissions = [ordered]@{ allow = @(); deny = @($deny); ask = @() } }
+    $path = Join-Path $root ('.bridge-settings-' + $id + '.json')
+    WriteAtomic $path ($obj | ConvertTo-Json -Depth 4)
+    return $path
 }
 
 # ---- Integrity manifest ----
@@ -795,10 +1058,10 @@ function Test-Integrity {
     if (-not (Test-Path $hashFile)) { return @{ ok = $false; detail = 'expected-hash file missing (run install.ps1)' } }
     $expectedText = ([IO.File]::ReadAllText($hashFile)).Trim()
     if ($expectedText -notmatch "`n" -and $expectedText -match '^[0-9A-Fa-f]{64}$') {
-        # Legacy single-hash form from pre-manifest installs: runner only.
-        $selfHash = (Get-FileHash $runnerPathSelf -Algorithm SHA256).Hash
-        if ($expectedText -ieq $selfHash) { return @{ ok = $true; detail = 'legacy runner-only hash (re-run install.ps1 to record the full manifest)' } }
-        return @{ ok = $false; detail = 'runner hash mismatch' }
+        # H10 (0.4.0): the legacy single-hash form from pre-manifest installs
+        # covered ONLY the runner and silently downgraded the rest. A
+        # product build refuses it rather than running under it.
+        return @{ ok = $false; detail = 'legacy single-hash manifest refused (it covers only the runner); re-run install.ps1 to record the full manifest' }
     }
     $seen = @{}
     foreach ($line in ($expectedText -split "`n")) {
@@ -864,7 +1127,7 @@ try {
     $integrityOk = $integ.ok
     if (-not $integrityOk) {
         Log "INTEGRITY MISMATCH: $($integ.detail); refusing to run jobs"
-        WriteHealth ([ordered]@{ checkedAt = (Get-Date).ToUniversalTime().ToString('o'); runnerVersion = $RUNNER_VERSION; integrityOk = $false; maxConcurrency = [int]$cfg.maxConcurrency; modeCeiling = $cfg.modeCeiling; adapters = @{}; detail = $integ.detail })
+        WriteHealth ([ordered]@{ checkedAt = (Get-Date).ToUniversalTime().ToString('o'); runnerVersion = $RUNNER_VERSION; integrityOk = $false; maxConcurrency = [int]$cfg.maxConcurrency; modeCeiling = $cfg.modeCeiling; modelCeiling = $cfg.modelCeiling; toolCeiling = $cfg.toolCeiling; runnerSha256 = (Get-FileSha256 $runnerPathSelf); configSha256 = (Get-FileSha256 $configFile); adapters = @{}; detail = $integ.detail })
         exit 1
     }
     if ($integ.detail -ne 'manifest ok') { Log "integrity: $($integ.detail)" }
@@ -967,10 +1230,13 @@ try {
                 effort = $null; cliVersion = $null; authOk = $null; integrityOk = $integrityOk
                 exitCode = $null; timedOut = $false; error = $null; warnings = @()
                 author = $null; charter = $null; requestedBy = $null; modeCeiling = $cfg.modeCeiling; maxConcurrency = [int]$cfg.maxConcurrency
+                allowedTools = $null; modelCeiling = $cfg.modelCeiling; toolCeiling = $cfg.toolCeiling; isolation = $null; settingsDeny = @()
                 jobSha256 = $null; cliPid = $null; timeoutSec = $null; outputSuspect = $false; suspectNote = $null
             }
             $statusOwned = $false   # $true once THIS attempt has written its 'running' status
             $execLock = $null       # this attempt's per-job execution lock stream, once taken
+            $jobSettingsFile = $null  # this attempt's per-job bridge-owned settings file (H1), once written
+            $jobMcpFile = $null  # this attempt's per-job filtered MCP config (H1), once written
             $jobHash = $null        # this file's claim hash, once computed below
             try {
                 # The claim key is the job file's own content hash, computed
@@ -1001,9 +1267,18 @@ try {
                 $job = $null
                 $parseError = $null
                 try { $job = $utf8.GetString($rawBytes) | ConvertFrom-Json } catch { $parseError = $_.Exception.Message }
+                # A non-string id is DEFERRED exactly like a parse error
+                # (closing audit): throwing here would skip the orphan
+                # check and the claim below, so identical redeliveries
+                # were never claimed and re-rejected on every drain - and
+                # a colliding post could make the catch overwrite a LIVE
+                # attempt's running status under the filename id. The
+                # filename id governs until the deferred throw after
+                # claiming.
+                $idError = $null
                 if ($job -and $job.id) {
-                    if ($job.id -isnot [string]) { throw 'validation: id must be a string' }
-                    if ($job.id -match $ID_PATTERN) { $id = $job.id; $fields.id = $id }
+                    if ($job.id -isnot [string]) { $idError = 'validation: id must be a string' }
+                    elseif ($job.id -match $ID_PATTERN) { $id = $job.id; $fields.id = $id }
                     else { $fields.warnings += "job id '$($job.id)' is not a safe id; using the filename id" }
                 }
 
@@ -1048,9 +1323,9 @@ try {
                                     effort = $priorRun.effort; cliVersion = $priorRun.cliVersion; authOk = $priorRun.authOk; integrityOk = $integrityOk
                                     exitCode = $null; timedOut = $false; error = 'previous attempt did not finish (runner or machine stopped mid-job); not re-run automatically - repost with changed content to retry'; warnings = @()
                                     author = $priorRun.author; charter = $priorRun.charter; requestedBy = $priorRun.requestedBy; modeCeiling = $priorRun.modeCeiling; maxConcurrency = $priorRun.maxConcurrency
-                                    jobSha256 = $priorRun.jobSha256; cliPid = $priorRun.cliPid; timeoutSec = $priorRun.timeoutSec; outputSuspect = $false; suspectNote = $null
+                                    jobSha256 = $priorRun.jobSha256; cliPid = $priorRun.cliPid; timeoutSec = $priorRun.timeoutSec; outputSuspect = $false; suspectNote = $null; allowedTools = $priorRun.allowedTools; modelCeiling = $priorRun.modelCeiling; toolCeiling = $priorRun.toolCeiling; isolation = $priorRun.isolation; settingsDeny = $priorRun.settingsDeny
                                 }
-                                WriteStatus $id $corpse
+                                WriteStatusDurable $id $corpse
                                 try { if ($priorRun.jobSha256) { SetClaimState $id $priorRun.jobSha256 'interrupted' } } catch {}
                                 Log "job $id interrupted: previous attempt's CLI (pid $($priorRun.cliPid)) is gone and the attempt never finished; resolved before processing the queued job"
                             }
@@ -1090,9 +1365,9 @@ try {
                                 effort = $priorRun.effort; cliVersion = $priorRun.cliVersion; authOk = $priorRun.authOk; integrityOk = $integrityOk
                                 exitCode = $null; timedOut = $false; error = 'previous attempt did not finish (runner or machine stopped mid-job); not re-run automatically - repost with changed content to retry'; warnings = @()
                                 author = $priorRun.author; charter = $priorRun.charter; requestedBy = $priorRun.requestedBy; modeCeiling = $priorRun.modeCeiling; maxConcurrency = $priorRun.maxConcurrency
-                                jobSha256 = $priorRun.jobSha256; cliPid = $priorRun.cliPid; timeoutSec = $priorRun.timeoutSec; outputSuspect = $false; suspectNote = $null
+                                jobSha256 = $priorRun.jobSha256; cliPid = $priorRun.cliPid; timeoutSec = $priorRun.timeoutSec; outputSuspect = $false; suspectNote = $null; allowedTools = $priorRun.allowedTools; modelCeiling = $priorRun.modelCeiling; toolCeiling = $priorRun.toolCeiling; isolation = $priorRun.isolation; settingsDeny = $priorRun.settingsDeny
                             }
-                            WriteStatus $id $corpse
+                            WriteStatusDurable $id $corpse
                             try { SetClaimState $id $priorRun.jobSha256 'interrupted' } catch {}
                             Log "job $id interrupted: previous attempt left a 'running' status with no recorded CLI pid and its timeout window has passed; resolved before processing the queued job"
                         }
@@ -1125,7 +1400,7 @@ try {
                         $fields.error = 'previous attempt did not finish (runner or machine stopped mid-job); not re-run automatically - repost with changed content to retry'
                         $fields.finishedAt = (Get-Date).ToUniversalTime().ToString('o')
                         ArchiveJobFile $jobFile
-                        WriteStatus $id $fields
+                        WriteStatusDurable $id $fields
                         try { SetClaimState $id $jobHash 'interrupted' } catch {}
                         $jobsRun++
                         Log "job $id interrupted: previous attempt never finished; archived without re-running"
@@ -1142,6 +1417,7 @@ try {
                 # bytes too, so it can never evict another claim by
                 # overwriting the live status later.
                 if ($parseError) { throw $parseError }
+                if ($idError) { throw $idError }
                 foreach ($prop in $job.PSObject.Properties.Name) {
                     if ($KNOWN_FIELDS -notcontains $prop) { $fields.warnings += "unknown field ignored: $prop" }
                 }
@@ -1195,7 +1471,7 @@ try {
                             $fields.error = 'previous attempt did not finish (runner or machine stopped mid-job); not re-run automatically - repost with changed content to retry'
                             $fields.finishedAt = (Get-Date).ToUniversalTime().ToString('o')
                             ArchiveJobFile $jobFile
-                            WriteStatus $id $fields
+                            WriteStatusDurable $id $fields
                             try { SetClaimState $id $jobHash 'interrupted' } catch {}
                             $jobsRun++
                             Log "job $id interrupted: previous attempt never finished; archived without re-running"
@@ -1267,6 +1543,53 @@ try {
                 $model = if ($job.model) { $job.model } else { $null }
                 if ($model -and ($model -notmatch $MODEL_PATTERN)) { throw "validation: model '$model' contains characters outside [A-Za-z0-9._/-] or starts with '-'" }
 
+                # Model ceiling (0.4.0, H5 - fleet v4.3 pattern, per-adapter
+                # ranks per design D2): applies only to adapters that
+                # declare modelRanks. A ranked alias matches exactly, or as
+                # a token inside a full model name (claude-opus-4-1 -> opus).
+                # An unranked model on a ranked adapter fails closed while
+                # a ceiling is in force.
+                if ($model -and $null -ne $cfg.modelCeiling -and $adapter.modelRanks) {
+                    $rankMap = @{}
+                    foreach ($rp in @($adapter.modelRanks.PSObject.Properties)) { $rankMap[([string]$rp.Name).ToLower()] = [int]$rp.Value }
+                    $ceilKey = ([string]$cfg.modelCeiling).ToLower()
+                    if (-not $rankMap.ContainsKey($ceilKey)) { throw "validation: the config modelCeiling '$($cfg.modelCeiling)' is not a ranked model alias for adapter '$adapterId' (ranked: $($rankMap.Keys -join ', ')); fix sessionbridge.config.json" }
+                    $modelRank = Get-ModelRank $model $rankMap
+                    if ($null -eq $modelRank) { throw "validation: model '$model' is not a ranked model for adapter '$adapterId' and a model ceiling ('$($cfg.modelCeiling)') is in force; use a ranked alias or full name containing one, or set modelCeiling to none in sessionbridge.config.json" }
+                    if ($modelRank -gt $rankMap[$ceilKey]) { throw "validation: model '$model' exceeds the bridge model ceiling '$($cfg.modelCeiling)' (sessionbridge.config.json; the owner raises the dial there, never in a job file)" }
+                }
+
+                # Tool scoping (0.4.0, H6 - decision D3): allowedTools is
+                # supported only on adapters that declare a known tool
+                # list (isolation.knownTools). Entries are bare names,
+                # parameterized forms of a known base, or mcp__<server>__<tool>.
+                $requestedTools = $null
+                if ($null -ne $job.allowedTools) {
+                    $knownTools0 = Get-AdapterKnownTools $adapter
+                    if (-not $knownTools0) { throw "validation: adapter '$adapterId' does not declare a known tool list, so allowedTools is not supported for it (see the H6 decision record in docs/customization.md); use the mode axis for this adapter" }
+                    $requestedTools = @()
+                    if ($job.allowedTools -is [string]) { $requestedTools = @([string]$job.allowedTools -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+                    elseif ($job.allowedTools -is [System.Array]) {
+                        foreach ($entry in $job.allowedTools) {
+                            if ($entry -isnot [string]) { throw 'validation: allowedTools entries must be strings' }
+                            $requestedTools += [string]$entry
+                        }
+                    } else { throw 'validation: allowedTools must be a string or an array of strings' }
+                    if ($requestedTools.Count -eq 0) { throw 'validation: allowedTools must name at least one tool - an empty set would run the CLI under ambient settings instead of the declared level' }
+                    foreach ($tool in $requestedTools) {
+                        if ($tool.Contains(',')) { throw "validation: allowedTools entry '$tool' contains a comma - an array entry names ONE tool (a comma-joined STRING is split into entries before validation; an array element may not smuggle a second tool past the known-tool and ceiling checks)" }
+                        if ($tool -match '^mcp__[A-Za-z0-9_\-]+__[A-Za-z0-9_\-]+$') {
+                            if ($null -ne $cfg.toolCeiling -and @($cfg.toolCeiling) -notcontains '*') { throw "validation: allowedTools entry '$tool' is an MCP tool and the config toolCeiling does not include '*'; MCP tools require a '*' tool ceiling (sessionbridge.config.json)" }
+                            continue
+                        }
+                        if ($tool -notmatch '^[A-Za-z0-9_\-]+(\([^()]*\))?$') { throw "validation: allowedTools entry '$tool' contains characters outside the tool pattern" }
+                        $base = Get-ToolBase $tool
+                        if (@($knownTools0) -notcontains $base) { throw "validation: allowedTools entry '$tool' is not a known tool for adapter '$adapterId'" }
+                        if ($null -ne $cfg.toolCeiling -and @($cfg.toolCeiling) -notcontains '*' -and @($cfg.toolCeiling) -notcontains $base) { throw "validation: allowedTools entry '$tool' exceeds the bridge tool ceiling ($(@($cfg.toolCeiling) -join ', ')) - the owner raises the dial in sessionbridge.config.json, never in a job file" }
+                    }
+                    $fields.allowedTools = $requestedTools
+                }
+
                 $timeoutSec = [int]$cfg.defaultTimeoutSec
                 if ($null -ne $job.timeoutSec) {
                     if ($job.timeoutSec -isnot [int] -and $job.timeoutSec -isnot [long] -and $job.timeoutSec -isnot [double]) { throw 'validation: timeoutSec must be a number' }
@@ -1286,6 +1609,31 @@ try {
                 }
                 if (-not $cwdOk) { throw "validation: cwd is outside the configured allowed roots: $cwd" }
                 $fields.cwd = $cwdFull; $fields.model = $model; $fields.effort = $effort
+
+                # Model ceiling, undeclared-model leg (closing audit): a
+                # job that omits 'model' otherwise takes whatever the
+                # project settings pin - and for claude-settings adapters
+                # those files ARE loaded (--setting-sources project,local),
+                # so a project "model" above the ceiling would silently
+                # spend past the owner's dial. Rank any project-pinned
+                # model and reject above the ceiling. The CLI's own
+                # default (no project pin) stays the owner's global
+                # choice - that residue is documented in SECURITY.md.
+                if (-not $model -and $null -ne $cfg.modelCeiling -and $adapter.modelRanks -and $adapter.isolation -and ([string]$adapter.isolation.kind -eq 'claude-settings')) {
+                    $rankMap2 = @{}
+                    foreach ($rp in @($adapter.modelRanks.PSObject.Properties)) { $rankMap2[([string]$rp.Name).ToLower()] = [int]$rp.Value }
+                    $ceilKey2 = ([string]$cfg.modelCeiling).ToLower()
+                    if ($rankMap2.ContainsKey($ceilKey2)) {
+                        foreach ($sf in @((Join-Path $cwdFull '.claude\settings.json'), (Join-Path $cwdFull '.claude\settings.local.json'))) {
+                            $projModel = $null
+                            try { if (Test-Path $sf) { $sj = [IO.File]::ReadAllText($sf, $utf8) | ConvertFrom-Json; if ($sj.model -is [string]) { $projModel = $sj.model } } } catch {}
+                            if ($projModel) {
+                                $pr = Get-ModelRank $projModel $rankMap2
+                                if ($null -ne $pr -and $pr -gt $rankMap2[$ceilKey2]) { throw "validation: this job declares no model, but the project settings ($sf) pin model '$projModel', which exceeds the bridge model ceiling '$($cfg.modelCeiling)'; declare a model at or under the ceiling in the job, or lower the project pin" }
+                            }
+                        }
+                    }
+                }
                 # Record the job's timeout in its status (NF2): if this
                 # attempt is later found as a pid-less 'running' status,
                 # the next drain recovers the exact timeout window from
@@ -1327,7 +1675,7 @@ try {
                     }
                     $adapterState[$adapterId] = $st
                     $healthAdapters[$adapterId] = [ordered]@{ version = $st.version; authOk = $st.authOk; detail = $st.detail }
-                    WriteHealth ([ordered]@{ checkedAt = (Get-Date).ToUniversalTime().ToString('o'); runnerVersion = $RUNNER_VERSION; integrityOk = $integrityOk; maxConcurrency = [int]$cfg.maxConcurrency; modeCeiling = $cfg.modeCeiling; adapters = $healthAdapters })
+                    WriteHealth ([ordered]@{ checkedAt = (Get-Date).ToUniversalTime().ToString('o'); runnerVersion = $RUNNER_VERSION; integrityOk = $integrityOk; maxConcurrency = [int]$cfg.maxConcurrency; modeCeiling = $cfg.modeCeiling; modelCeiling = $cfg.modelCeiling; toolCeiling = $cfg.toolCeiling; runnerSha256 = (Get-FileSha256 $runnerPathSelf); configSha256 = (Get-FileSha256 $configFile); adapters = $healthAdapters })
                     Log "adapter $adapterId preflight: exe=$exe version=$($st.version) authOk=$($st.authOk) ($($st.detail))"
                 }
                 $ast = $adapterState[$adapterId]
@@ -1376,7 +1724,6 @@ try {
                 WriteStatus $id $fields
                 $statusOwned = $true
                 Log "job $id start (adapter=$adapterId cwd=$cwdFull mode=$mode timeout=${timeoutSec}s)"
-                WriteAtomic (Join-Path $outbox "$id.prompt.txt") $promptText
 
                 # Compose the command line from validated pieces only.
                 $cliArgs = @()
@@ -1393,13 +1740,90 @@ try {
                 if ($effort -and $adapter.effortArgs) {
                     foreach ($a in @($adapter.effortArgs)) { $cliArgs += ([string]$a).Replace('{value}', $effort) }
                 }
-                # Denylist scan of the ADAPTER-EMITTED args, done BEFORE the
-                # prompt is substituted in (see Assert-NoBypassArgs). The raw
-                # promptArgs TEMPLATES are adapter-authored too, so they are
-                # scanned in this same pre-substitution pass - with {prompt}
-                # still an unsubstituted placeholder token, the prompt TEXT
-                # itself is never scanned.
+                # Denylist scan of the ADAPTER-EMITTED args as composed so
+                # far (base args, timeout, mode, model, effort - all
+                # adapter-authored templates with validated substitutions).
+                # It runs BEFORE the isolation block appends bridge-owned
+                # args: the settings path embeds the job id and the
+                # --allowedTools value embeds job-declared tool parameters,
+                # and a job id like 'fix-auth-bypass' or a parameter like
+                # Read(src/bypass.ts) is legitimate content, not a bypass
+                # flag (closing audit). Bridge-constructed args are not
+                # adapter-emitted and are deliberately not scanned.
                 Assert-NoBypassArgs $cliArgs $adapterId 'the job invocation'
+
+                # Ambient-config isolation (0.4.0, H1 - fleet F1 shape),
+                # for adapters declaring isolation.kind 'claude-settings':
+                # a per-job bridge-owned --settings file (deny enumeration
+                # when allowedTools was declared), --setting-sources
+                # project,local (the user source is never loaded), and
+                # --strict-mcp-config with the bridge-owned empty MCP file
+                # unless the job declares MCP tools.
+                $isolationTail = @()
+                if ($adapter.isolation -and ([string]$adapter.isolation.kind -eq 'claude-settings')) {
+                    $knownTools1 = Get-AdapterKnownTools $adapter
+                    Ensure-BridgeMcpFile
+                    # Deny basis: the job's declared tools normally. When
+                    # the job declares NONE but the owner set a toolCeiling,
+                    # the ceiling itself is the basis (closing-audit
+                    # BLOCKER: an omitted allowedTools must not defeat an
+                    # owner-configured ceiling by leaving the deny list
+                    # empty). A '*' ceiling bounds nothing, so it supplies
+                    # no basis - the mode axis alone governs, as documented.
+                    $denyBasis = $requestedTools
+                    $ceilingBasis = $false
+                    if ($null -eq $denyBasis -and $null -ne $cfg.toolCeiling -and @($cfg.toolCeiling) -notcontains '*') { $denyBasis = @($cfg.toolCeiling | ForEach-Object { [string]$_ }); $ceilingBasis = $true }
+                    $denyInfo = Get-SettingsDenyForAdapter $knownTools1 $denyBasis
+                    $jobSettingsFile = New-JobSettingsFile $id $denyInfo.deny
+                    # ARGUMENT ORDER IS LOAD-BEARING (live failure on
+                    # CK-W45, 2026-12-07): claude's --allowedTools and
+                    # --mcp-config are VARIADIC options - each greedily
+                    # consumes following POSITIONAL arguments as more
+                    # values. The prompt is a positional argument, so no
+                    # variadic option may stand immediately before it.
+                    # --allowedTools is therefore emitted FIRST (the
+                    # options after it stop the consumption), and
+                    # --strict-mcp-config/--mcp-config move to
+                    # $isolationTail, appended AFTER the prompt below, so
+                    # the bridge MCP file is --mcp-config's only value.
+                    # The original order made claude resolve the prompt
+                    # text itself as an MCP config path and die at
+                    # startup: "MCP config file not found: <cwd>\<prompt>".
+                    if ($requestedTools) { $cliArgs += '--allowedTools'; $cliArgs += ($requestedTools -join ',') }
+                    $cliArgs += '--settings'; $cliArgs += $jobSettingsFile
+                    $cliArgs += '--setting-sources'; $cliArgs += 'project,local'
+                    $declaresMcp = $false
+                    $declaredServers = @()
+                    if ($requestedTools) { foreach ($t2 in @($requestedTools)) { if ([string]$t2 -match '^mcp__([A-Za-z0-9_\-]+)__') { $declaresMcp = $true; if ($declaredServers -notcontains $Matches[1]) { $declaredServers += $Matches[1] } } } }
+                    if (-not $declaresMcp) { $isolationTail = @('--strict-mcp-config', '--mcp-config', $bridgeMcpFile) }
+                    else {
+                        # Filtered strict-MCP (closing audit): declaring
+                        # MCP tools no longer drops strict mode. The
+                        # per-job config holds ONLY the declared servers,
+                        # copied from the project .mcp.json / user config;
+                        # when none of them is defined there, strict mode
+                        # stays with the empty bridge config and the
+                        # declared tools are simply unavailable.
+                        $mcpSel = New-JobMcpFile $id $declaredServers $cwdFull
+                        if ($mcpSel.path) {
+                            $jobMcpFile = $mcpSel.path
+                            $isolationTail = @('--strict-mcp-config', '--mcp-config', $jobMcpFile)
+                            $fields.warnings += "job declares MCP tools; strict MCP kept with a bridge-filtered config holding only the declared server(s): $($mcpSel.found -join ', ') (copied from the project .mcp.json / user config; servers defined anywhere else are not loaded)"
+                        } else {
+                            $isolationTail = @('--strict-mcp-config', '--mcp-config', $bridgeMcpFile)
+                            $fields.warnings += 'job declares MCP tools, but none of the declared server(s) is defined in the project .mcp.json or the user config; strict MCP kept with the empty bridge config, so those MCP tools are unavailable to this run'
+                        }
+                    }
+                    $fields.isolation = 'claude-settings: bridge-owned --settings file + --setting-sources project,local + strict MCP with a bridge-owned config (empty, or filtered to the declared servers when MCP tools are declared)'
+                    $fields.settingsDeny = @($denyInfo.deny)
+                    if ($ceilingBasis) { $fields.warnings += 'no allowedTools declared: the config toolCeiling was applied as the deny basis, so known tools outside the ceiling are denied by the bridge settings file' }
+                    if (-not $denyInfo.applied) { $fields.warnings += 'no allowedTools declared and no toolCeiling set: no deny enumeration applied - workspace allow-rules still govern tool approval under the declared mode (see SECURITY.md residue)' }
+                }
+
+                # The raw promptArgs TEMPLATES are adapter-authored too, so
+                # they are scanned in this pre-substitution pass - with
+                # {prompt} still an unsubstituted placeholder token, the
+                # prompt TEXT itself is never scanned.
                 $promptArgs = $null
                 if ([string]$adapter.promptDelivery -eq 'argument') {
                     $promptArgs = $adapter.invoke.promptArgs
@@ -1412,6 +1836,29 @@ try {
                     $stdinText = ''
                     foreach ($a in @($promptArgs)) { $cliArgs += ([string]$a).Replace('{prompt}', $promptText) }
                 }
+
+                # Isolation tail (H1): appended only AFTER the prompt, so
+                # the variadic --mcp-config can never swallow the prompt
+                # positional (see the load-bearing note above).
+                if ($isolationTail.Count -gt 0) { foreach ($a3 in @($isolationTail)) { $cliArgs += [string]$a3 } }
+
+                # Prompt-length guard (0.4.0, H11 - design D4): the Win32
+                # command line caps near 32,767 chars for the WHOLE line.
+                # Argument-delivery adapters therefore get an honest,
+                # estimated budget; stdin adapters keep promptMaxChars.
+                if ([string]$adapter.promptDelivery -eq 'argument') {
+                    $estLen = $exePath.Length + 1
+                    foreach ($a2 in @($cliArgs)) { $estLen += (Quote-Arg ([string]$a2)).Length + 1 }
+                    $capLen = 32000
+                    if ($exePath -match '\.(cmd|bat)$') { $capLen = 8000 }
+                    if ($estLen -gt $capLen) { throw "validation: composed command line would be about $estLen chars, over the limit for argument prompt delivery on adapter '$adapterId' ($capLen chars budgeted; the Win32 command-line cap is ~32767, and a .cmd/.bat shim lowers the practical cap to ~8191 through cmd.exe); shorten the prompt (promptMaxChars does not raise the OS limit) or use a stdin-delivery adapter" }
+                }
+
+                # The prompt artifact is written only after every
+                # validation - including the length guard above - has
+                # passed, so a rejected job leaves no orphan prompt file
+                # beside its rejected status (closing audit).
+                WriteAtomic (Join-Path $outbox "$id.prompt.txt") $promptText
 
                 try {
                     # NF2 (a): the cliPid write is the VERY FIRST action
@@ -1429,7 +1876,7 @@ try {
                     $execLock = $null
                     throw
                 }
-                $ctx = @{ id = $id; fields = $fields; jobFile = $jobFile; jobHash = $jobHash; handle = $handle; started = $started; execLock = $execLock }
+                $ctx = @{ id = $id; fields = $fields; jobFile = $jobFile; jobHash = $jobHash; handle = $handle; started = $started; execLock = $execLock; settingsFile = $jobSettingsFile; mcpFile = $jobMcpFile }
                 [void]$batch.Add($ctx)
                 if ($batch.Count -ge [int]$cfg.maxConcurrency) { Complete-Batch $batch }
                 continue
@@ -1443,6 +1890,8 @@ try {
                 $fields.error = $_.Exception.Message
                 Log "job $id $($fields.state): $($_.Exception.Message)"
                 if ($execLock) { Exit-JobLock $id $execLock; $execLock = $null }
+                if ($jobSettingsFile) { try { Remove-Item $jobSettingsFile -Force -ErrorAction SilentlyContinue } catch {}; $jobSettingsFile = $null }
+                if ($jobMcpFile) { try { Remove-Item $jobMcpFile -Force -ErrorAction SilentlyContinue } catch {}; $jobMcpFile = $null }
                 # If this attempt never reached its own 'running' status
                 # (validation rejection, malformed JSON, claims failure),
                 # the prior attempt's artifacts are archived BEFORE this
@@ -1453,7 +1902,7 @@ try {
                 # Same archive-before-final-status order as the success
                 # path (see above): the job file leaves the inbox first.
                 try { ArchiveJobFile $jobFile } catch {}
-                try { WriteStatus $id $fields } catch {}
+                try { WriteStatusDurable $id $fields } catch {}
                 try { SetClaimState $id $jobHash $fields.state } catch {}
                 $jobsRun++
             }

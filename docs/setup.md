@@ -2,7 +2,7 @@
 
 The runner only ever sees a folder. A "client" is anything that can put a
 job JSON into `inbox/` and read files from `outbox/` — the transport is
-whatever moves files between the client and that folder. Four routes are in
+whatever moves files between the client and that folder. Five routes are in
 use; all of them work with the included clients
 (`client/sessionbridge.sh` for bash, `client/sessionbridge.ps1` for
 PowerShell). If you write your own client, the contract is in the README:
@@ -112,6 +112,18 @@ The share's ACLs are the whole security story on this route: grant write
 access to the inbox **only** to the accounts that should be able to run
 jobs. Never expose the share anonymously or beyond your LAN/VPN.
 
+## Route 5 — Tailscale (Route 2 over a tailnet)
+
+The SSH/scp route carried over a Tailscale tailnet instead of a LAN:
+same client, same commands, with the runner addressed by its MagicDNS
+name and the traffic encrypted and device-authenticated by WireGuard —
+no port forwarding and no SSH exposure to the internet. This is the
+route to use when the client and the runner live on different networks,
+and it is the shape in production use. The full guide — setup, tailnet
+ACL tightening, and what the tailnet does and does not protect (inbox
+write is still code execution; tailnet membership is not job
+authorization): **[docs/tailscale.md](tailscale.md)**.
+
 ## Parallel drains (all routes)
 
 Whichever transport you use, one drain executes up to `maxConcurrency`
@@ -145,6 +157,7 @@ the short ones queued behind it to start in the next wave.
 |---|---|---|---|
 | Local folder | tick-bound | none | same machine |
 | SSH / scp | seconds (with fire) | SSH server + key | your SSH key management |
+| Tailscale | seconds (with fire) | Tailscale on both machines + Route 2 | your tailnet ACLs + SSH key management |
 | Synced folder | sync-bound | a sync account | the sync provider sees job content |
 | Network share | tick-bound | a share + ACLs | your share ACLs |
 

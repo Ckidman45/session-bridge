@@ -81,6 +81,7 @@ Get-Content "$env:USERPROFILE\session-bridge\outbox\smoke-001.out.txt"
 
 Full walkthrough, troubleshooting, and uninstall: **[docs/install.md](docs/install.md)**.
 Connecting a client from another machine: **[docs/setup.md](docs/setup.md)**.
+Connecting over Tailscale (the tailnet option): **[docs/tailscale.md](docs/tailscale.md)**.
 
 ## Adapters
 
@@ -91,12 +92,12 @@ sourced from the vendor's documentation — see each file's `sources`.
 
 | Adapter | CLI | Prompt via | Status |
 |---|---|---|---|
-| `antigravity` | Antigravity (`agy`) | argument (`-p`) | verified (official docs) |
-| `claude-code` | Claude Code (`claude`) | argument | verified (official docs) |
-| `codex` | OpenAI Codex (`codex`) | stdin (`exec -`) | community (official docs; effort form unconfirmed on a live binary — see adapter notes) |
-| `gemini-cli` | Gemini CLI (`gemini`) | argument (`-p`) | verified (official docs) — legacy for consumer accounts: Google ended Gemini CLI service for AI Pro / Ultra / free tiers on 2026-06-18; paid API-key and Code Assist access continues, see adapter notes |
-| `opencode` | OpenCode (`opencode`) | argument | community (docs-verified; **no readonly tier** — see adapter notes; auto tier has no OS sandbox) |
-| `aider` | Aider (`aider`) | argument (`--message`) | community (docs; mapping is an inference) |
+| `antigravity` | Antigravity (`agy`) | argument (`-p`) | verified — live round trip 2026-12-07 (agy 1.5.14, signed in): job completed, exact requested output |
+| `claude-code` | Claude Code (`claude`) | argument | verified — live round trip + H1 isolation test 2026-12-07 (claude 2.1.322, signed in): completed; the bridge's deny enumeration is delivered on every run and `.mcp.json` servers provably do not load (strict-MCP marker test) — deny-beats-allow precedence itself is Anthropic's documented rule; hooks residue proven live and documented |
+| `codex` | OpenAI Codex (`codex`) | stdin (no positional; `exec` reads piped stdin) | verified — live round trip through the bridge on CKLaptop, 2026-12-07 (codex-cli 0.174.0, ChatGPT account, model gpt-6-luna). The docs-derived argv was wrong for this build in four places, each found only against the real binary: the approval flag (rejected after `exec`; inert before it — the governing form is `-c approval_policy="never"`), the `-` sentinel (options after it are not parsed), the git-repo check (`--skip-git-repo-check` required for arbitrary job directories), and executable resolution (npm shims cannot be launched directly, so the adapter names the real binary inside the npm layout). All corrected and re-verified end-to-end; see adapter notes |
+| `gemini-cli` | Gemini CLI (`gemini`) | argument (`-p`) | docs only — NOT live-verified (no Gemini CLI binary in the maintainer's fleet) — legacy for consumer accounts: Google ended Gemini CLI service for AI Pro / Ultra / free tiers on 2026-06-18; paid API-key and Code Assist access continues, see adapter notes |
+| `opencode` | OpenCode (`opencode`) | argument | community (docs-verified, not live-verified — no fleet binary; **no readonly tier** — see adapter notes; auto tier has no OS sandbox) |
+| `aider` | Aider (`aider`) | argument (`--message`) | community (docs; mapping is an inference; not live-verified — no fleet binary) |
 | `generic-example` | template | either | copy it to add your own CLI |
 
 Details and the customization routes (new adapters, transports, profiles,
@@ -111,12 +112,28 @@ explicitly, choosing any mode its adapter defines (`readonly` /
 modes). A job with a missing or empty `mode` is rejected — permission is
 never inherited silently. The owner's config may cap what jobs can
 declare with a **mode ceiling** dial; the shipped example config sets it
-to `readonly`, and setting it to `none` (or removing it) means no ceiling
-at all — the full range, by the owner's choice. Every status record
+to `readonly`, and setting it to `none` (or removing it) *in a present
+config* means no ceiling at all — the full range, by the owner's choice.
+(A missing config *file* is different: the runner refuses to run, so a
+ceiling can never disappear silently.) Every status record
 states the mode the job declared and the ceiling in force. Optional:
 `cwd` (must sit under a configured allowlist), `model`, `effort`,
 `timeoutSec` (default 600), and provenance fields `author` / `charter` /
 `requestedBy`.
+
+**Tool and model scoping (0.4.0).** On adapters that declare a known
+tool list (today: Claude Code), a job may also declare `allowedTools`;
+the run is then isolated from ambient CLI config — a bridge-owned
+settings file denies every tool the job did not declare (deny beats a
+project allow-rule), the user settings source is never loaded, and MCP
+servers stay unloaded unless the job declares MCP tools (then only the
+declared servers load, through a bridge-filtered strict config).
+The owner's config caps declarations with `toolCeiling` — which also
+becomes the deny basis for jobs that declare no `allowedTools` — and
+bounds model cost with a ranked `modelCeiling` (default `sonnet` on
+adapters that declare model ranks). Residues — project *hooks*, and
+jobs on bridges with no `toolCeiling` set — are stated in
+[SECURITY.md](SECURITY.md) and recorded on every status.
 
 **Jobs run in parallel.** A drain validates and claims jobs serially, in
 inbox order, then executes up to `maxConcurrency` of them at once —
@@ -174,16 +191,25 @@ the ability to believe their output.
 
 ## Project status
 
-Pre-1.0 and Windows-first: the runner is PowerShell because the session wall
-is sharpest on Windows. macOS (LaunchAgent) and Linux (systemd --user)
-launchers are documented routes in
-[docs/customization.md](docs/customization.md); the runner already executes
-under PowerShell 7 on those platforms for testing. The test harness
+Pre-1.0. **Windows is the supported platform for 0.4.0** — Windows 10/11,
+PowerShell 5.1, the shipped `windows\install.ps1`; every verification claim
+in this repo (the test suite on real Windows, the live adapter round trips)
+was earned there. **macOS and Linux are not yet supported: no installers
+are shipped for them and nothing on those platforms is live-verified.** The
+launcher sketches in [docs/customization.md](docs/customization.md)
+(LaunchAgent, systemd --user) are extension points for builders, not a
+support statement; the runner executing under PowerShell 7 on those
+platforms is a property of the development test harness only. A port, if
+one is scoped, ships only after the same live-verification standard is met
+on real machines there. The test harness
 (`tests/run-tests.ps1`) exercises the guards against a fake CLI — including
 argument-delivery quoting, integrity refusal, auth-hold behavior,
 process-tree kill, the required-mode and ceiling-dial rules in both
-directions, and the parallel-drain exactly-once probes at the shipped
-dial of 5 — with no real AI CLI needed.
+directions, the parallel-drain exactly-once probes at the shipped
+dial of 5, and the 0.4.0 guards: ambient-isolation deny enumeration and
+its precedence over a project allow, the model and tool ceilings,
+missing-config and legacy-manifest refusal, the Win32 prompt-length
+guard, and retention count caps — with no real AI CLI needed.
 
 ## License
 

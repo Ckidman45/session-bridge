@@ -22,13 +22,43 @@ and the job contract is JSON. This page lists the routes, labeled honestly:
 | `retentionDays` | 30 | Outbox artifacts older than this are archived (daily pass); archived artifacts and done job files older than this are deleted, so disk use stays bounded. |
 | `logRotateBytes` | 1048576 | `runner.log` rotation size (newest 3 rotations kept). |
 | `authProbeTimeoutSec` | 20 | Budget for each adapter's auth check. |
-| `promptMaxChars` | 200000 | Maximum prompt size. |
+| `promptMaxChars` | 200000 | Maximum prompt size. For **argument-delivery** adapters the effective cap is lower and honest (0.4.0): the runner estimates the composed command line before launch and rejects a job whose estimate exceeds 32,000 chars — the Win32 command-line limit (~32,767) applies to the whole line, not the prompt alone. Stdin-delivery adapters keep the full `promptMaxChars` contract. |
+| `modelCeiling` | `sonnet` (0.4.0) | The owner's dial on model cost, fleet v4.3 pattern: a ranked-alias ceiling for adapters that declare `modelRanks` (claude-code: `haiku` < `sonnet` < `opus`). A job naming a ranked alias above the ceiling — or a full model name containing one, e.g. `claude-opus-4-1` — is rejected before the CLI runs; an unranked model on a ranked adapter is rejected while a ceiling is in force. Set to `null` / `"none"` / `"open"` in a present config to disable. Adapters without `modelRanks` are not ranked by the bridge and are unaffected. Every status and the health record state the ceiling in force. |
+| `toolCeiling` | no ceiling (0.4.0) | The owner's cap on per-job `allowedTools` declarations: an array of tool base names, or `["*"]` for every known tool (MCP tools require `"*"`). A job declaring a tool outside the ceiling is rejected. On isolation adapters, a job that declares no `allowedTools` is denied every known tool outside the ceiling (the ceiling becomes the deny basis), so omitting the declaration cannot defeat the cap. |
+| `retentionDoneMaxFiles` / `retentionArchiveMaxFiles` / `retentionOutboxMaxFiles` | 1000 each (0.4.0) | Count legs of retention, alongside `retentionDays`: each tree is also pruned to at most this many files (oldest first). Claim files (`*.claims.json` / `*.claims.lock`) and `_`-prefixed health files are exempt. |
 | `outputCapBytes` | 52428800 | Captured stdout+stderr per job; a CLI that produces more is killed and the job fails. Stored artifacts are additionally truncated at 1,000,000 chars per stream. |
 
 Editing the config (or an adapter) changes its hash: re-run `install.ps1`
 afterwards to re-record the integrity manifest, or the runner will refuse
 to run. A malformed config fails closed — the runner logs a `CONFIG ERROR`,
-records it in the health file, and runs nothing.
+records it in the health file, and runs nothing. **A missing config also
+fails closed** (0.4.0): the installer always seeds one, so a missing file
+is loss or tamper, never a silent removal of the ceilings. An owner who
+wants no ceiling sets the dial to `null` / `"none"` inside a *present*
+config — that is the explicit, recorded choice. Likewise, a legacy
+single-hash integrity manifest (pre-manifest installs) is **refused** in
+0.4.0 rather than run under reduced coverage; re-run `install.ps1` to
+record the full manifest.
+
+### Tool scoping and the H6 decision record (0.4.0)
+
+Jobs may declare `allowedTools` (an array of tool names, or a
+comma-separated string) — **only** on adapters that declare a known tool
+list (`isolation.knownTools`, today: `claude-code`). Entries are bare tool
+names, parameterized forms of a known base (`Bash(python:*)`), or
+`mcp__<server>__<tool>`. An empty set is rejected (it would run the CLI
+under ambient settings instead of a declared level), an unknown tool is
+rejected, and the config `toolCeiling` caps what may be declared.
+
+**Decision record.** A generic, all-adapter tool-scoping axis was assessed
+for 0.4.0 and **not** built: only Claude Code exposes a stable, enumerable
+tool set with a deny-precedence mechanism the bridge can enforce. For the
+other adapters the `mode` axis remains the tool-scoping axis. Inventing
+per-CLI tool lists from documentation would be unverified guesswork on a
+safety-critical surface — the same failure the Codex adapter's
+community status honestly flags. If a future CLI ships an enumerable,
+enforceable tool surface, its adapter can declare `knownTools` and gain
+`allowedTools` + deny enumeration without a runner redesign.
 
 **Raising the ceiling does not revive an already-rejected job.** A
 rejected post claims its bytes (jobs are at-most-once, claimed before

@@ -56,7 +56,19 @@ Write-Output "recorded integrity manifest ($($covered.Count) files) in sessionbr
 
 $identity  = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $runnerPath = Join-Path $TargetRoot 'sessionbridge.ps1'
-$action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runnerPath`""
+# Console suppression, task-action half (0.4.0, H3 - fleet v4.5): a plain
+# powershell.exe action with -WindowStyle Hidden does NOT suppress Windows
+# Terminal windows under terminal delegation. Running the action through
+# conhost.exe --headless gives the whole job tree a headless console host -
+# no window exists to delegate. Fall back (with a warning) where conhost is
+# absent.
+$conhost = Join-Path $env:SystemRoot 'System32\conhost.exe'
+if (Test-Path $conhost) {
+    $action = New-ScheduledTaskAction -Execute $conhost -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$runnerPath`""
+} else {
+    Write-Warning "conhost.exe not found; registering a plain powershell.exe task action - console windows may appear when jobs run (see SECURITY.md)"
+    $action    = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runnerPath`""
+}
 $logon     = New-ScheduledTaskTrigger -AtLogOn -User $identity
 $tick      = New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes $TickMinutes) -RepetitionDuration (New-TimeSpan -Days 3650)
 $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
